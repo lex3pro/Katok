@@ -8,7 +8,9 @@
 import os
 import re
 import shutil
+import struct
 import tempfile
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME = "katok-scanner"
@@ -22,6 +24,31 @@ def exe_ok(path):
         f.seek(max(0, size - 4096))
         tail = f.read()
     return head == b"MZ" and b"MEI\x0c\x0b\x0a\x0b\x0e" in tail
+
+
+def exe_build(path):
+    """Номер сборки, зашитый в exe (константа BUILD внутри katok_scanner), или None."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        i = data.rfind(b"MEI\x0c\x0b\x0a\x0b\x0e")
+        if i < 0:
+            return None
+        pkg, toc, toclen = struct.unpack("!III", data[i + 8:i + 20])
+        p, end = len(data) - pkg + toc, len(data) - pkg + toc + toclen
+        while p < end:
+            size, off, clen, _ulen, cflag, etype = struct.unpack("!iIIIBc", data[p:p + 18])
+            name = data[p + 18:p + size].rstrip(b"\0").decode("utf-8", "replace")
+            if etype == b"s" and name == "katok_scanner":
+                raw = data[len(data) - pkg + off:len(data) - pkg + off + clen]
+                if cflag:
+                    raw = zlib.decompress(raw)
+                m = re.search(rb"20\d{6}-\d+", raw)
+                return m.group(0).decode() if m else None
+            p += size
+    except Exception:
+        return None
+    return None
 
 
 def main():
@@ -52,8 +79,8 @@ def main():
     exe = os.path.join(work, "dist", NAME + ".exe")
     if not os.path.exists(exe):
         raise SystemExit("PyInstaller не дал на выходе " + exe)
-    if not exe_ok(exe):
-        raise SystemExit("Собранный exe не прошёл проверку целостности")
+    if not exe_ok(exe) or exe_build(exe) != build:
+        raise SystemExit("Собранный exe не прошёл проверку (целостность / номер сборки)")
 
     dst = os.path.join(HERE, "Установщик", NAME + ".exe")
     shutil.copyfile(exe, dst)
@@ -63,6 +90,7 @@ def main():
     print("Готово: сборка", build)
     print("  Установщик\\%s.exe  (%.1f МБ)" % (NAME, os.path.getsize(dst) / 1048576))
     print("  version.txt =", build)
+    print("Теперь опубликуй: ОПУБЛИКОВАТЬ.bat")
 
 
 if __name__ == "__main__":

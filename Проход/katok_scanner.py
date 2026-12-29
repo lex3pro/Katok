@@ -12,14 +12,18 @@ import http.cookiejar
 import json
 import os
 import queue
+import re
+import struct
 import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
 import urllib.error
+import urllib.parse
 import urllib.request
 import winsound
+import zlib
 
 # В собранном exe (PyInstaller) файлы лежат рядом с exe, а не во временной папке
 if getattr(sys, "frozen", False):
@@ -70,25 +74,24 @@ RELAY_CHANNEL = rl.getint("channel", fallback=1) if rl else 1
 RELAY_BUTTON = rl.getboolean("manual_button", fallback=True) if rl else True
 HID_VID, HID_PID = 0x16C0, 0x05DF   # dcttech USBRelay4 и клоны
 
-# Удалённое обновление через сервер парка: сторож сверяет BUILD с version.txt
-# на сервере при запуске, дальше раз в час вне сеансов и по кнопке на экране;
-# при отличии скачивает новый exe. Туда же раз в 10 минут киоск складывает
-# копии своих логов (папка logs).
+# Удалённое обновление из GitHub. Сторож сверяет BUILD с version.txt в репозитории
+# (при запуске, дальше раз в час вне сеансов и по кнопке на экране); при отличии
+# скачивает exe из тега v<сборка>: содержимое тега не меняется, поэтому файл
+# всегда ровно тот, что объявлен в version.txt.
 upd = cfg["update"] if cfg.has_section("update") else None
 UPDATE_ENABLED = upd.getboolean("enabled", fallback=True) if upd else True
-UPDATE_URL = (upd.get("url", fallback="") if upd else "").strip().rstrip("/")
-UPDATE_LOGIN = (upd.get("login", fallback="") if upd else "").strip()
-UPDATE_PASSWORD = (upd.get("password", fallback="") if upd else "").strip()
+UPDATE_REPO = (upd.get("repo", fallback="lex3pro/Katok") if upd else "lex3pro/Katok").strip().strip("/")
+UPDATE_BRANCH = (upd.get("branch", fallback="main") if upd else "main").strip() or "main"
+UPDATE_PATH = (upd.get("path", fallback="Проход") if upd else "Проход").strip().strip("/")
+UPDATE_EXE = (upd.get("exe", fallback="Установщик/katok-scanner.exe")
+              if upd else "Установщик/katok-scanner.exe").strip().strip("/")
+# токен нужен только для закрытого репозитория (fine-grained PAT, Contents: read)
+UPDATE_TOKEN = (upd.get("token", fallback="") if upd else "").strip()
 # время, когда обновляться НЕЛЬЗЯ (если расписание CRM недоступно), чч:мм
 UPDATE_BLOCK_FROM = (upd.get("block_from", fallback="10:30") if upd else "10:30").strip()
 UPDATE_BLOCK_TO = (upd.get("block_to", fallback="22:45") if upd else "22:45").strip()
-UPDATE_FTP = ""
-if UPDATE_URL and UPDATE_LOGIN:
-    from urllib.parse import quote as _q
-    UPDATE_FTP = UPDATE_URL.replace(
-        "ftp://", "ftp://%s:%s@" % (_q(UPDATE_LOGIN), _q(UPDATE_PASSWORD)), 1)
 
-BUILD = "20261229-6"   # версия сборки; сверяется с version.txt на сервере (см. СБОРКА.bat)
+BUILD = "20261229-7"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)
 crm = cfg["crm"] if cfg.has_section("crm") else None
@@ -464,15 +467,15 @@ class App:
 
     def _do_check_update(self):
         try:
-            src = find_update()
+            found = find_update()
         except Exception:
-            src = None
-        if src:
+            found = None
+        if found:
             log("ОБНОВЛЕНИЕ: запущено вручную (кнопка)")
             self.root.after(0, lambda: self.upd_btn.config(
                 text="ОБНОВЛЯЮ — окно закроется и откроется заново"))
             time.sleep(1.5)
-            apply_update(src)   # батник перезапустит всё сам
+            apply_update(*found)   # батник перезапустит всё сам
             return
         self.root.after(0, lambda: self.upd_btn.config(text="✓ ВЕРСИЯ АКТУАЛЬНА", state="normal"))
         self.root.after(3200, lambda: self.upd_btn.config(
@@ -644,55 +647,43 @@ def start_app_process():
     return subprocess.Popen([pyw, os.path.join(BASE, "katok_scanner.py")], cwd=BASE)
 
 
+def raw_url(ref, *parts):
+    """Адрес файла в репозитории на GitHub: raw/<ветка или тег>/<путь>."""
+    return "https://raw.githubusercontent.com/%s/%s/%s" % (
+        UPDATE_REPO, ref, "/".join(urllib.parse.quote(p, safe="/") for p in parts))
+
+
+def http_get(url, timeout):
+    headers = {"User-Agent": "katok-scanner/" + BUILD}
+    if UPDATE_TOKEN:
+        headers["Authorization"] = "Bearer " + UPDATE_TOKEN
+    return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout)
+
+
 def find_update():
-    """Новая версия: локальная папка updates или FTP-сервер (version.txt)."""
+    """Новая версия: (откуда брать, номер сборки) или None.
+    Источники — флешка (папка updates рядом с exe) и GitHub (version.txt на ветке)."""
     if not getattr(sys, "frozen", False) or not UPDATE_ENABLED:
         return None
     # локальный запасной путь — флешкой в C:\KatokScanner\updates
     src = os.path.join(BASE, "updates", "katok-scanner.exe")
     try:
         if os.path.exists(src) and os.path.getmtime(src) > os.path.getmtime(sys.executable) + 5:
-            return src
+            return src, None
     except OSError:
         pass
-    # сервер парка: version.txt со штампом версии
-    if UPDATE_FTP:
-        try:
-            with urllib.request.urlopen(UPDATE_FTP + "/version.txt", timeout=10) as r:
-                remote = r.read().decode("utf-8", "replace").strip()
-            if remote and remote != BUILD:
-                return UPDATE_FTP + "/katok-scanner.exe"
-        except Exception:
-            pass
-    return None
-
-
-def sync_logs():
-    """Копии логов на сервер парка (FTP), чтобы смотреть их удалённо."""
-    if not (UPDATE_URL and UPDATE_LOGIN):
-        return
+    # GitHub: version.txt на ветке; параметр в адресе — чтобы CDN не подсунул старое
+    if not UPDATE_REPO:
+        return None
     try:
-        import ftplib
-        from urllib.parse import urlparse
-        u = urlparse(UPDATE_URL)
-        ftp = ftplib.FTP(timeout=15)
-        ftp.connect(u.hostname, u.port or 21)   # порт из настройки, а не только 21-й
-        ftp.login(UPDATE_LOGIN, UPDATE_PASSWORD)
-        path = "/" + u.path.strip("/")
-        try:
-            ftp.cwd(path + "/logs")
-        except Exception:
-            ftp.mkd(path + "/logs")
-            ftp.cwd(path + "/logs")
-        prefix = os.environ.get("COMPUTERNAME", "kiosk")
-        for name in ("scan.log", "watchdog.log", "update.log"):
-            p = os.path.join(BASE, name)
-            if os.path.exists(p):
-                with open(p, "rb") as f:
-                    ftp.storbinary("STOR " + prefix + "-" + name, f)
-        ftp.quit()
+        with http_get(raw_url(UPDATE_BRANCH, UPDATE_PATH, "version.txt")
+                      + "?t=" + str(int(time.time())), 20) as r:
+            remote = r.read(100).decode("utf-8", "replace").strip()
     except Exception:
-        pass  # сервер недоступен — не шумим, попробуем в следующий раз
+        return None  # GitHub недоступен — попробуем в следующий раз
+    if re.fullmatch(r"20\d{6}-\d+", remote) and remote != BUILD:
+        return raw_url("v" + remote, UPDATE_PATH, UPDATE_EXE), remote
+    return None
 
 
 def exe_ok(path):
@@ -709,13 +700,39 @@ def exe_ok(path):
     return head == b"MZ" and b"MEI\x0c\x0b\x0a\x0b\x0e" in tail
 
 
-def apply_update(src):
-    """Подменить exe и перезапустить сторожа (через батник: сам себя не перезапишешь)."""
-    wdlog("ОБНОВЛЕНИЕ: применяю " + (src.split("@")[-1] if src.startswith("ftp://") else src))
-    if src.startswith("ftp://"):
+def exe_build(path):
+    """Номер сборки, зашитый в exe (константа BUILD внутри katok_scanner), или None."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        i = data.rfind(b"MEI\x0c\x0b\x0a\x0b\x0e")
+        if i < 0:
+            return None
+        pkg, toc, toclen = struct.unpack("!III", data[i + 8:i + 20])
+        p, end = len(data) - pkg + toc, len(data) - pkg + toc + toclen
+        while p < end:
+            size, off, clen, _ulen, cflag, etype = struct.unpack("!iIIIBc", data[p:p + 18])
+            name = data[p + 18:p + size].rstrip(b"\0").decode("utf-8", "replace")
+            if etype == b"s" and name == "katok_scanner":
+                raw = data[len(data) - pkg + off:len(data) - pkg + off + clen]
+                if cflag:
+                    raw = zlib.decompress(raw)
+                m = re.search(rb"20\d{6}-\d+", raw)
+                return m.group(0).decode() if m else None
+            p += size
+    except Exception:
+        return None
+    return None
+
+
+def apply_update(src, version=None):
+    """Подменить exe и перезапустить сторожа (через батник: сам себя не перезапишешь).
+    version — номер сборки, который обязан оказаться внутри нового exe."""
+    wdlog("ОБНОВЛЕНИЕ: применяю " + src)
+    if src.startswith("http"):
         dst = os.path.join(BASE, "update-download.exe")
         try:
-            with urllib.request.urlopen(src, timeout=300) as r, open(dst, "wb") as f:
+            with http_get(src, 300) as r, open(dst, "wb") as f:
                 while True:
                     chunk = r.read(65536)
                     if not chunk:
@@ -725,8 +742,8 @@ def apply_update(src):
         except Exception as e:
             wdlog("ОБНОВЛЕНИЕ: скачать не удалось — " + repr(e))
             return
-    if not exe_ok(src):
-        wdlog("ОБНОВЛЕНИЕ: файл битый или скачан не полностью — не применяю: " + src)
+    if not exe_ok(src) or (version and exe_build(src) != version):
+        wdlog("ОБНОВЛЕНИЕ: файл битый, обрезан или не той версии — не применяю: " + src)
         return
     bat = os.path.join(BASE, "update-apply.bat")
     body = (
@@ -782,12 +799,11 @@ def watchdog_mode():
     wdlog("сторож запущен, поднимаю приложение | build " + BUILD)
     start_app_process()
     # обновление при первой загрузке (утром киоск стартует до сеансов)
-    src = find_update()
-    if src:
-        apply_update(src)
+    found = find_update()
+    if found:
+        apply_update(*found)
     sched = Summary() if (CRM_URL and CRM_LOGIN and CRM_PASSWORD) else None
     last_sched = last_check = 0.0
-    last_sync = 0.0
     while True:
         time.sleep(60)
         # расписание подновляем раз в час (для окна обновлений)
@@ -800,12 +816,9 @@ def watchdog_mode():
         # авто-обновление не чаще раза в час и только вне сеансов
         if time.time() - last_check > 3600 and quiet_now(sched):
             last_check = time.time()
-            src = find_update()
-            if src:
-                apply_update(src)
-        if time.time() - last_sync > 600:   # логи на сервер раз в 10 минут
-            last_sync = time.time()
-            threading.Thread(target=sync_logs, daemon=True).start()
+            found = find_update()
+            if found:
+                apply_update(*found)
         try:
             alive = process_alive(int(open(PIDFILE).read().strip()))
         except Exception:
