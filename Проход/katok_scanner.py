@@ -1,0 +1,857 @@
+# -*- coding: utf-8 -*-
+# Каток — контроль прохода (турникет). Локальное приложение сканера.
+# QR-сканер (USB HID-клавиатура, напр. Newland FM430) «печатает» содержимое
+# QR-кода и Enter; приложение отправляет JWT на hook валидации CRM «+1»
+# (POST /hooks/katok/validate, Bearer api_key из config.ini) и показывает
+# вердикт. Реле пока не подключено — турникет эмулируется экраном:
+# полоса «ТУРНИКЕТ: ОТКРЫТ/ЗАКРЫТ» + зелёный/красный экран + звук.
+
+import configparser
+import datetime as dt
+import http.cookiejar
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import urllib.error
+import urllib.request
+import winsound
+
+# В собранном exe (PyInstaller) файлы лежат рядом с exe, а не во временной папке
+if getattr(sys, "frozen", False):
+    BASE = os.path.dirname(sys.executable)
+else:
+    BASE = os.path.dirname(os.path.abspath(__file__))
+CONFIG = os.path.join(BASE, "config.ini")
+LOG = os.path.join(BASE, "scan.log")
+PIDFILE = os.path.join(BASE, "app.pid")
+
+
+def process_alive(pid):
+    """Жив ли процесс с таким pid (Windows)."""
+    import ctypes
+    SYNCHRONIZE = 0x00100000
+    h = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, 0, pid)
+    if h:
+        ctypes.windll.kernel32.CloseHandle(h)
+        return True
+    return False
+
+cfg = configparser.ConfigParser()
+# utf-8-sig: файл мог быть перезаписан PowerShell-установщиком (BOM) — читаем оба варианта
+if not cfg.read(CONFIG, encoding="utf-8-sig"):
+    raise SystemExit("Не найден config.ini рядом со скриптом: " + CONFIG)
+sc = cfg["scanner"]
+URL = sc.get("url")
+API_KEY = sc.get("api_key")
+TIMEOUT = sc.getfloat("timeout_sec", fallback=8)
+OPEN_SEC = sc.getfloat("open_duration_sec", fallback=3)
+RESET_SEC = sc.getfloat("reset_after_sec", fallback=30)
+
+# COM-порт сканера (Newland FM430 в режиме Virtual COM Port, драйвер UFCOM).
+# "auto" = искать по USB-коду устройства (VID_1EAB), номер порта может меняться.
+COM_PORT = sc.get("port", fallback="").strip()
+COM_BAUD = sc.getint("baudrate", fallback=9600)
+
+# Реле турникета: ch340 (MyPads/HW-667 через COM-порт) или hid (USBRelay4)
+rl = cfg["relay"] if cfg.has_section("relay") else None
+RELAY_ENABLED = rl.getboolean("enabled", fallback=False) if rl else False
+RELAY_TYPE = (rl.get("type", fallback="auto").strip().lower() if rl else "auto")
+RELAY_PORT = rl.get("port", fallback="auto").strip() if rl else "auto"
+RELAY_BAUD = rl.getint("baudrate", fallback=9600) if rl else 9600
+RELAY_ON = bytes.fromhex(rl.get("on_cmd", fallback="A00101A2")) if rl else b""
+RELAY_OFF = bytes.fromhex(rl.get("off_cmd", fallback="A00100A1")) if rl else b""
+RELAY_HOLD = rl.getfloat("hold_sec", fallback=0.8) if rl else 0.8
+RELAY_CHANNEL = rl.getint("channel", fallback=1) if rl else 1
+RELAY_BUTTON = rl.getboolean("manual_button", fallback=True) if rl else True
+HID_VID, HID_PID = 0x16C0, 0x05DF   # dcttech USBRelay4 и клоны
+
+# Удалённое обновление через сервер парка: сторож сверяет BUILD с version.txt
+# на сервере при запуске, дальше раз в час вне сеансов и по кнопке на экране;
+# при отличии скачивает новый exe. Туда же раз в 10 минут киоск складывает
+# копии своих логов (папка logs).
+upd = cfg["update"] if cfg.has_section("update") else None
+UPDATE_ENABLED = upd.getboolean("enabled", fallback=True) if upd else True
+UPDATE_URL = (upd.get("url", fallback="") if upd else "").strip().rstrip("/")
+UPDATE_LOGIN = (upd.get("login", fallback="") if upd else "").strip()
+UPDATE_PASSWORD = (upd.get("password", fallback="") if upd else "").strip()
+# время, когда обновляться НЕЛЬЗЯ (если расписание CRM недоступно), чч:мм
+UPDATE_BLOCK_FROM = (upd.get("block_from", fallback="10:30") if upd else "10:30").strip()
+UPDATE_BLOCK_TO = (upd.get("block_to", fallback="22:45") if upd else "22:45").strip()
+UPDATE_FTP = ""
+if UPDATE_URL and UPDATE_LOGIN:
+    from urllib.parse import quote as _q
+    UPDATE_FTP = UPDATE_URL.replace(
+        "ftp://", "ftp://%s:%s@" % (_q(UPDATE_LOGIN), _q(UPDATE_PASSWORD)), 1)
+
+BUILD = "20261229-6"   # версия сборки; сверяется с version.txt на сервере (см. СБОРКА.bat)
+
+# CRM для сводки дня на главном экране (валидация билетов этого не использует)
+crm = cfg["crm"] if cfg.has_section("crm") else None
+CRM_URL = crm.get("url") if crm else ""
+CRM_LOGIN = crm.get("login", fallback="") if crm else ""
+CRM_PASSWORD = crm.get("password", fallback="") if crm else ""
+CRM_REFRESH = crm.getint("refresh_sec", fallback=300) if crm else 300
+CRM_ORIGIN = CRM_URL.rsplit("/api", 1)[0] if CRM_URL else ""
+
+# Причины отказа → текст на экране
+REASONS = {
+    "ALREADY_USED": "БИЛЕТ УЖЕ ИСПОЛЬЗОВАН",
+    "REFUNDED": "БИЛЕТ АННУЛИРОВАН / НЕ ОПЛАЧЕН",
+    "INVALID_SIGNATURE": "QR НЕ РАСПОЗНАН (чужой или повреждён)",
+    "UNAUTHORIZED": "КЛЮЧ СКАНЕРА НЕ ПРИНЯТ — проверь config.ini",
+    "NOT_FOUND": "БИЛЕТ НЕ НАЙДЕН",
+    "EXPIRED": "ВРЕМЯ СЕАНСА ИСТЕКЛО",
+}
+
+
+class Summary:
+    """Сводка дня из CRM: сеансы, занятость, текущий/ближайший сеанс.
+
+    Работает по админ-API (логин в [crm] config.ini), к валидации билетов
+    отношения не имеет: недоступность CRM не влияет на сканирование.
+    """
+
+    def __init__(self):
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.jar))
+        self.sessions = []          # последний успешный ответ
+        self.ok = False
+
+    def _post(self, path, body):
+        req = urllib.request.Request(
+            CRM_URL + path, data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": CRM_ORIGIN},
+            method="POST")
+        with self.opener.open(req, timeout=15) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def _login(self):
+        self._post("/auth/login", {"login": CRM_LOGIN, "password": CRM_PASSWORD})
+
+    def refresh(self):
+        """Одна попытка обновить расписание (с одним перелогином при 401)."""
+        if not CRM_URL or not CRM_LOGIN or not CRM_PASSWORD:
+            return  # сводка выключена: учётка не задана в config.ini
+        try:
+            r = self._post("/ops/katok/list_schedule", {"input": {"clientCalendar": True}})
+            self.sessions = r.get("output", {}).get("sessions", [])
+            self.ok = True
+            return
+        except urllib.error.HTTPError as e:
+            if e.code not in (401, 403):
+                raise
+        self._login()
+        r = self._post("/ops/katok/list_schedule", {"input": {"clientCalendar": True}})
+        self.sessions = r.get("output", {}).get("sessions", [])
+        self.ok = True
+
+    # ---------- форматирование ----------
+    @staticmethod
+    def _parse(iso):
+        return dt.datetime.fromisoformat(iso)
+
+    def lines(self):
+        """Две строки для главного экрана."""
+        if not (CRM_URL and CRM_LOGIN and CRM_PASSWORD):
+            return ["", ""]  # сводка выключена — строк нет
+        if not self.ok or not self.sessions:
+            return ["Сводка недоступна", ""]
+        now = dt.datetime.now(dt.timezone(dt.timedelta(hours=3)))  # МСК, честная таймзона
+        today = now.date()
+        todays = [s for s in self.sessions if s.get("date") == str(today)
+                  and s.get("status") != "katok__sess_cancelled"]
+        if not todays:
+            return ["Сегодня сеансов нет", ""]
+        n = len(todays)
+        line1 = "Сегодня, %s: %d %s" % (
+            today.strftime("%d.%m"), n,
+            "сеанс" if n % 10 == 1 and n % 100 != 11 else "сеанса" if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else "сеансов")
+        cur = [s for s in todays
+               if self._parse(s["start_at"]) <= now < self._parse(s["end_at"])]
+        if cur:
+            s = cur[0]
+            line2 = "Идёт сейчас: %s · занято %d из %d" % (
+                s.get("slotTitle", ""), s.get("booked", 0), s.get("capacity", 0))
+        else:
+            nxt = [s for s in todays if self._parse(s["start_at"]) > now]
+            if nxt:
+                s = nxt[0]
+                line2 = "Сейчас сеанса нет · следующий %s (%s)" % (
+                    s.get("slotTitle", ""),
+                    s["start_at"][11:16])
+            else:
+                line2 = "Сеансы на сегодня закончились"
+        return [line1, line2]
+
+
+SCANNER_VID, SCANNER_PID = 0x1EAB, 0x1D06   # Newland FM430 (Virtual COM)
+RELAY_VID, RELAY_PID = 0x1A86, 0x7523        # CH340 (реле HW-667 и др.)
+
+
+def find_port(vid, pid):
+    """Найти COM-порт устройства по USB-кодам (номер порта «плавает»)."""
+    from serial.tools import list_ports
+    for p in list_ports.comports():
+        if p.vid == vid and p.pid == pid:
+            return p.device
+    return None
+
+
+class Relay:
+    """Реле турникета: кратковременный импульс «открыто».
+
+    Два типа плат: ch340 (MyPads/HW-667, COM-порт, байтовые команды)
+    и hid (dcttech USBRelay4, USB-HID). type=auto пробует обе.
+    Ошибки не бросает — сканирование и экран всегда важнее реле.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+
+    def _pulse_ch340(self):
+        import serial
+        port = find_port(RELAY_VID, RELAY_PID) if RELAY_PORT == "auto" else RELAY_PORT
+        if not port:
+            return False
+        with self.lock:
+            with serial.Serial(port, RELAY_BAUD, timeout=1) as ser:
+                ser.write(RELAY_ON)
+                time.sleep(RELAY_HOLD)
+                ser.write(RELAY_OFF)
+        log("РЕЛЕ: импульс " + port + " (ch340)")
+        return True
+
+    def _pulse_hid(self):
+        import hid
+        with self.lock:
+            h = hid.device()
+            h.open(HID_VID, HID_PID)
+            ch = RELAY_CHANNEL
+            h.write([0x00, 0xFF, ch, 0x01, 0x00, 0x00, 0x00, 0x00])
+            time.sleep(RELAY_HOLD)
+            h.write([0x00, 0xFF, ch, 0x00, 0x00, 0x00, 0x00, 0x00])
+            h.close()
+        log("РЕЛЕ: импульс hid, канал " + str(ch))
+        return True
+
+    def pulse(self):
+        if not RELAY_ENABLED:
+            return
+        try:
+            if RELAY_TYPE in ("auto", "ch340"):
+                if self._pulse_ch340():
+                    return
+                if RELAY_TYPE == "ch340":
+                    log("РЕЛЕ: плата ch340 не найдена (VID_1A86)")
+                    return
+            if RELAY_TYPE in ("auto", "hid"):
+                self._pulse_hid()
+        except Exception as e:
+            log("РЕЛЕ ошибка: " + repr(e))
+
+
+def wdlog(msg):
+    """Журнал сторожа."""
+    try:
+        with open(os.path.join(BASE, "watchdog.log"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + " | " + msg + "\n")
+    except OSError:
+        pass
+
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S") + " | " + msg + "\n"
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError:
+        pass
+
+
+def beep_ok():
+    try:
+        winsound.Beep(1500, 250)
+    except Exception:
+        pass
+
+
+def beep_err():
+    try:
+        winsound.Beep(400, 350)
+        winsound.Beep(300, 350)
+    except Exception:
+        pass
+
+
+def beep_net():
+    try:
+        for _ in range(3):
+            winsound.Beep(250, 300)
+            time.sleep(0.1)
+    except Exception:
+        pass
+
+
+class App:
+    def __init__(self):
+        self.q = queue.Queue()
+        self.scans = queue.Queue()  # токены из COM-порта
+        self.busy = False
+
+        self.root = tk.Tk()
+        self.root.title("Каток — контроль прохода")
+        self.root.geometry("1000x700")
+        self.root.attributes("-topmost", True)
+        self.root.configure(bg="#111827")
+
+        # Номер сборки — мелким шрифтом в левом верхнем углу
+        self.build_lbl = tk.Label(
+            self.root, text="сборка " + BUILD, font=("Segoe UI", 9),
+            bg="#111827", fg="#6b7280", anchor="w", padx=10,
+        )
+        self.build_lbl.pack(fill=tk.X)
+
+        # Полоса «турникета» (эмуляция, пока нет реле)
+        self.gate = tk.Label(
+            self.root, text="ТУРНИКЕТ:  ЗАКРЫТ", font=("Segoe UI", 22, "bold"),
+            bg="#374151", fg="#e5e7eb", pady=10,
+        )
+        self.gate.pack(fill=tk.X)
+
+        # Главный вердикт
+        self.status = tk.Label(
+            self.root, text="СКАННИРУЙТЕ\nQR-КОД", font=("Segoe UI", 56, "bold"),
+            bg="#111827", fg="#e5e7eb",
+        )
+        self.status.pack(expand=True, fill=tk.BOTH)
+
+        # Сводка дня (только на главном экране): плитки сеансов
+        self.tiles = tk.Frame(self.root, bg="#111827")
+        self.tiles.pack(fill=tk.X, padx=24, pady=(4, 0))
+
+        # Подпись (клиент / причина / служебное)
+        self.sub = tk.Label(
+            self.root, text="Поднесите билет к сканеру", font=("Segoe UI", 24),
+            bg="#111827", fg="#9ca3af",
+        )
+        self.sub.pack(fill=tk.X, pady=8)
+
+        # Скрытое поле ввода — в него «печатает» сканер
+        self.entry = tk.Entry(self.root, font=("Consolas", 10), width=60)
+        self.entry.pack(side=tk.BOTTOM, pady=4)
+        self.entry.bind("<Return>", self.on_scan)
+        self.entry.bind("<KP_Enter>", self.on_scan)
+        self.entry.focus_set()
+
+        # Ручное открытие (для персонала; пишется в журнал)
+        if RELAY_BUTTON:
+            self.manual_btn = tk.Button(
+                self.root, text="ОТКРЫТЬ ТУРНИКЕТ  (ручное)",
+                command=self.manual_open, font=("Segoe UI", 10, "bold"),
+                bg="#1f2937", fg="#9ca3af", activebackground="#374151",
+                activeforeground="#e5e7eb", bd=0, pady=6, cursor="hand2")
+            self.manual_btn.pack(side=tk.BOTTOM, fill=tk.X)
+
+        # Проверить обновление вручную (сразу, не дожидаясь окна)
+        self.upd_btn = tk.Button(
+            self.root, text="⟳ ПРОВЕРИТЬ ОБНОВЛЕНИЕ",
+            command=self.check_update_click, font=("Segoe UI", 10, "bold"),
+            bg="#1f2937", fg="#6b7280", activebackground="#374151",
+            activeforeground="#e5e7eb", bd=0, pady=5, cursor="hand2")
+        self.upd_btn.pack(side=tk.BOTTOM, fill=tk.X)
+
+        self.root.after(250, self.keep_focus)
+        self.root.after(100, self.poll)
+
+        if COM_PORT:
+            threading.Thread(target=self.serial_reader, daemon=True).start()
+
+        # сводка дня: фоновое обновление из CRM
+        self.summary = Summary()
+        self.relay = Relay()
+        self.last_dash = 0.0
+        if CRM_URL:
+            threading.Thread(target=self.summary_loop, daemon=True).start()
+
+    # ---------- сводка дня ----------
+    def summary_loop(self):
+        while True:
+            try:
+                self.summary.refresh()
+            except Exception as e:
+                self.summary.ok = False
+                log("СВОДКА ошибка: " + repr(e))
+            time.sleep(CRM_REFRESH if self.summary.ok else 60)
+
+    def render_dash(self):
+        # плитки сеансов дня
+        for w in self.tiles.winfo_children():
+            w.destroy()
+        if not self.summary.ok:
+            return
+        now = dt.datetime.now(dt.timezone(dt.timedelta(hours=3)))
+        todays = [s for s in self.summary.sessions
+                  if s.get("date") == str(now.date())
+                  and s.get("status") != "katok__sess_cancelled"]
+        todays.sort(key=lambda s: s.get("start_at", ""))
+        for s in todays:
+            try:
+                start = self.summary._parse(s["start_at"])
+                end = self.summary._parse(s["end_at"])
+            except Exception:
+                continue
+            cur = start <= now < end
+            past = now >= end
+            if cur:
+                border, bg, fg = "#22c55e", "#14532d", "#dcfce7"
+            elif past:
+                border, bg, fg = "#111827", "#1f2937", "#6b7280"
+            else:
+                border, bg, fg = "#1f2937", "#1f2937", "#e5e7eb"
+            title = s.get("slotTitle", "")
+            if cur:
+                title += "   ·   ИДЁТ СЕЙЧАС"
+            outer = tk.Frame(self.tiles, bg=border)
+            inner = tk.Frame(outer, bg=bg)
+            top = tk.Label(inner, text=title, font=("Segoe UI", 14, "bold"),
+                           bg=bg, fg=fg, anchor="w")
+            top.pack(fill=tk.X, padx=14, pady=(7, 0))
+            cnt = tk.Label(
+                inner, text="куплено %d из %d" % (s.get("booked", 0), s.get("capacity", 0)),
+                font=("Segoe UI", 11), bg=bg, fg=fg, anchor="w")
+            cnt.pack(fill=tk.X, padx=14, pady=(0, 7))
+            inner.pack(fill=tk.X, padx=2, pady=2)
+            outer.pack(fill=tk.X, pady=3)
+
+    # ---------- COM-порт сканера ----------
+    def serial_reader(self):
+        import serial
+        while True:
+            port = find_port(SCANNER_VID, SCANNER_PID) if COM_PORT == "auto" else COM_PORT
+            if not port:
+                log("СКАНЕР: COM-порт не найден (VID_1EAB) — повтор через 3 с")
+                time.sleep(3)
+                continue
+            try:
+                with serial.Serial(port, COM_BAUD, timeout=1) as ser:
+                    log("COM-порт открыт: " + port + " @" + str(COM_BAUD))
+                    buf = b""
+                    while True:
+                        chunk = ser.read(256)
+                        if not chunk:
+                            continue
+                        buf += chunk
+                        # строка закончена (CR/LF) или накопился длинный токен
+                        if buf.endswith((b"\r", b"\n")) or len(buf) > 800:
+                            token = buf.decode("utf-8", errors="replace").strip()
+                            buf = b""
+                            if token:
+                                self.scans.put(token)
+            except Exception as e:
+                log("COM ошибка (" + port + "): " + repr(e) + " — переподключение через 3 с")
+                time.sleep(3)
+
+    # ---------- проверка обновления вручную ----------
+    def check_update_click(self):
+        self.upd_btn.config(state="disabled", text="ПРОВЕРЯЮ…")
+        threading.Thread(target=self._do_check_update, daemon=True).start()
+
+    def _do_check_update(self):
+        try:
+            src = find_update()
+        except Exception:
+            src = None
+        if src:
+            log("ОБНОВЛЕНИЕ: запущено вручную (кнопка)")
+            self.root.after(0, lambda: self.upd_btn.config(
+                text="ОБНОВЛЯЮ — окно закроется и откроется заново"))
+            time.sleep(1.5)
+            apply_update(src)   # батник перезапустит всё сам
+            return
+        self.root.after(0, lambda: self.upd_btn.config(text="✓ ВЕРСИЯ АКТУАЛЬНА", state="normal"))
+        self.root.after(3200, lambda: self.upd_btn.config(
+            text="⟳ ПРОВЕРИТЬ ОБНОВЛЕНИЕ", state="normal"))
+
+    # ---------- ручное открытие ----------
+    def manual_open(self):
+        log("РУЧНОЕ открытие турникета (кнопка на экране)")
+        for job in ("gate_job", "reset_job"):
+            j = getattr(self, job, None)
+            if j:
+                try:
+                    self.root.after_cancel(j)
+                except Exception:
+                    pass
+                setattr(self, job, None)
+        self.gate.config(text="ТУРНИКЕТ:  ОТКРЫТ (ручное)", bg="#16a34a", fg="white")
+        self.gate_job = self.root.after(int(OPEN_SEC * 1000), self.close_gate)
+        threading.Thread(target=self.relay.pulse, daemon=True).start()
+
+    # ---------- скан ----------
+    def on_scan(self, _event=None):
+        token = self.entry.get().strip()
+        self.entry.delete(0, tk.END)
+        self.submit(token)
+
+    def submit(self, token):
+        token = (token or "").strip()
+        if not token:
+            return
+        if self.busy:
+            log("IGNORED (идёт проверка предыдущего): " + token[:20] + "…")
+            return
+        # отменяем незавершённые таймеры прошлого вердикта
+        for job in ("gate_job", "reset_job"):
+            j = getattr(self, job, None)
+            if j:
+                try:
+                    self.root.after_cancel(j)
+                except Exception:
+                    pass
+                setattr(self, job, None)
+        self.busy = True
+        self.show("ПРОВЕРКА…", token[:20] + "…", "#713f12", "#fde68a")
+        threading.Thread(target=self.worker, args=(token,), daemon=True).start()
+
+    def worker(self, token):
+        last_err = None
+        for attempt in (1, 2):  # один автоповтор при сбое сети
+            try:
+                req = urllib.request.Request(
+                    URL,
+                    data=json.dumps({"token": token}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": "Bearer " + API_KEY,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                    data = json.loads(r.read().decode("utf-8"))
+                self.q.put(("done", token, data))
+                return
+            except urllib.error.HTTPError as e:
+                try:
+                    data = json.loads(e.read().decode("utf-8"))
+                    self.q.put(("done", token, data))
+                except Exception:
+                    self.q.put(("done", token, {"status": "ERROR", "reason": "HTTP_" + str(e.code)}))
+                return
+            except Exception as e:
+                last_err = repr(e)
+                if attempt == 1:
+                    time.sleep(1)
+        self.q.put(("net", token, last_err))
+
+    # ---------- результат ----------
+    def poll(self):
+        try:
+            while True:
+                kind, token, data = self.q.get_nowait()
+                if kind == "net":
+                    self.on_net(token, data)
+                else:
+                    self.on_result(token, data)
+        except queue.Empty:
+            pass
+        # токены, пришедшие из COM-порта сканера
+        try:
+            while True:
+                self.submit(self.scans.get_nowait())
+        except queue.Empty:
+            pass
+        # раз в 30 с перерисовать сводку (актуальный «идёт сейчас»)
+        if self.summary.ok and time.time() - self.last_dash > 30:
+            self.last_dash = time.time()
+            self.render_dash()
+        self.root.after(100, self.poll)
+
+    def on_result(self, token, data):
+        self.busy = False
+        tail = token[:16] + "…" + token[-6:]
+        status = data.get("status")
+        if status == "OK":
+            name = data.get("client_info") or ""
+            log("OK " + name + " | " + tail)
+            threading.Thread(target=beep_ok, daemon=True).start()
+            self.show("ПРОХОДИТЕ", name, "#14532d", "#bbf7d0")
+            self.gate.config(text="ТУРНИКЕТ:  ОТКРЫТ", bg="#16a34a", fg="white")
+            self.gate_job = self.root.after(int(OPEN_SEC * 1000), self.close_gate)
+            # реальный импульс на реле турникета
+            threading.Thread(target=self.relay.pulse, daemon=True).start()
+        else:
+            reason = data.get("reason", "?")
+            text = REASONS.get(reason, "ОТКАЗ: " + reason)
+            log("ERROR " + reason + " | " + tail)
+            threading.Thread(target=beep_err, daemon=True).start()
+            self.show("ОТКАЗАНО", text, "#7f1d1d", "#fecaca")
+            self.gate.config(text="ТУРНИКЕТ:  ЗАКРЫТ", bg="#374151", fg="#e5e7eb")
+            # автосброс отказа на главный экран
+            self.reset_job = self.root.after(int(RESET_SEC * 1000), self.close_gate)
+
+    def on_net(self, token, err):
+        self.busy = False
+        log("NET " + err + " | " + token[:16] + "…")
+        threading.Thread(target=beep_net, daemon=True).start()
+        self.show(
+            "НЕТ СВЯЗИ\nС СЕРВЕРОМ",
+            "Проверь интернет и повтори скан. Проход — вручную.",
+            "#1e3a8a", "#bfdbfe",
+        )
+
+    def close_gate(self):
+        self.gate.config(text="ТУРНИКЕТ:  ЗАКРЫТ", bg="#374151", fg="#e5e7eb")
+        self.show("СКАННИРУЙТЕ\nQR-КОД", "Поднесите билет к сканеру", "#111827", "#e5e7eb")
+        # вернуть сводку дня на главный экран (sub переупаковываем после неё)
+        self.tiles.pack(fill=tk.X, padx=24, pady=(4, 0))
+        self.sub.pack(fill=tk.X, pady=8)
+        self.render_dash()
+
+    # ---------- оформление ----------
+    def show(self, main, sub, bg, fg):
+        self.status.config(text=main, bg=bg, fg=fg)
+        self.sub.config(text=sub, bg=bg, fg=fg)
+        self.root.configure(bg=bg)
+        self.build_lbl.config(bg=bg)
+        # на экранах вердикта сводка не нужна
+        self.tiles.pack_forget()
+
+    def keep_focus(self):
+        # Окно всегда поверх и фокус в поле сканера
+        if self.root.focus_displayof() is None or True:
+            try:
+                self.entry.focus_set()
+            except tk.TclError:
+                pass
+        self.root.after(250, self.keep_focus)
+
+    def run(self):
+        log("=== приложение запущено | " + URL + " ===")
+        self.root.mainloop()
+
+
+def start_app_process():
+    """Запустить приложение (из сторожа). В exe-сборке — сам exe, в dev — pythonw."""
+    if getattr(sys, "frozen", False):
+        return subprocess.Popen([sys.executable], cwd=BASE)
+    pyw = sys.executable.replace("python.exe", "pythonw.exe")
+    return subprocess.Popen([pyw, os.path.join(BASE, "katok_scanner.py")], cwd=BASE)
+
+
+def find_update():
+    """Новая версия: локальная папка updates или FTP-сервер (version.txt)."""
+    if not getattr(sys, "frozen", False) or not UPDATE_ENABLED:
+        return None
+    # локальный запасной путь — флешкой в C:\KatokScanner\updates
+    src = os.path.join(BASE, "updates", "katok-scanner.exe")
+    try:
+        if os.path.exists(src) and os.path.getmtime(src) > os.path.getmtime(sys.executable) + 5:
+            return src
+    except OSError:
+        pass
+    # сервер парка: version.txt со штампом версии
+    if UPDATE_FTP:
+        try:
+            with urllib.request.urlopen(UPDATE_FTP + "/version.txt", timeout=10) as r:
+                remote = r.read().decode("utf-8", "replace").strip()
+            if remote and remote != BUILD:
+                return UPDATE_FTP + "/katok-scanner.exe"
+        except Exception:
+            pass
+    return None
+
+
+def sync_logs():
+    """Копии логов на сервер парка (FTP), чтобы смотреть их удалённо."""
+    if not (UPDATE_URL and UPDATE_LOGIN):
+        return
+    try:
+        import ftplib
+        from urllib.parse import urlparse
+        u = urlparse(UPDATE_URL)
+        ftp = ftplib.FTP(timeout=15)
+        ftp.connect(u.hostname, u.port or 21)   # порт из настройки, а не только 21-й
+        ftp.login(UPDATE_LOGIN, UPDATE_PASSWORD)
+        path = "/" + u.path.strip("/")
+        try:
+            ftp.cwd(path + "/logs")
+        except Exception:
+            ftp.mkd(path + "/logs")
+            ftp.cwd(path + "/logs")
+        prefix = os.environ.get("COMPUTERNAME", "kiosk")
+        for name in ("scan.log", "watchdog.log", "update.log"):
+            p = os.path.join(BASE, name)
+            if os.path.exists(p):
+                with open(p, "rb") as f:
+                    ftp.storbinary("STOR " + prefix + "-" + name, f)
+        ftp.quit()
+    except Exception:
+        pass  # сервер недоступен — не шумим, попробуем в следующий раз
+
+
+def exe_ok(path):
+    """Цел ли файл сборки: заголовок MZ в начале и «печать» архива PyInstaller
+    в конце. Обрезанный exe ставить нельзя — киоск останется без окна и без сторожа."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            head = f.read(2)
+            f.seek(max(0, size - 4096))
+            tail = f.read()
+    except OSError:
+        return False
+    return head == b"MZ" and b"MEI\x0c\x0b\x0a\x0b\x0e" in tail
+
+
+def apply_update(src):
+    """Подменить exe и перезапустить сторожа (через батник: сам себя не перезапишешь)."""
+    wdlog("ОБНОВЛЕНИЕ: применяю " + (src.split("@")[-1] if src.startswith("ftp://") else src))
+    if src.startswith("ftp://"):
+        dst = os.path.join(BASE, "update-download.exe")
+        try:
+            with urllib.request.urlopen(src, timeout=300) as r, open(dst, "wb") as f:
+                while True:
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            src = dst
+        except Exception as e:
+            wdlog("ОБНОВЛЕНИЕ: скачать не удалось — " + repr(e))
+            return
+    if not exe_ok(src):
+        wdlog("ОБНОВЛЕНИЕ: файл битый или скачан не полностью — не применяю: " + src)
+        return
+    bat = os.path.join(BASE, "update-apply.bat")
+    body = (
+        "@echo off\r\n"
+        "cd /d " + BASE + "\r\n"
+        "taskkill /f /im katok-scanner.exe >nul 2>&1\r\n"
+        "ping -n 4 127.0.0.1 >nul\r\n"
+        "echo %date% %time% copying " + src + " >> update.log\r\n"
+        "copy /Y \"" + src + "\" katok-scanner.exe >>update.log 2>&1\r\n"
+        "del /q update-download.exe >nul 2>&1\r\n"
+        "start \"\" katok-scanner.exe --watchdog\r\n"
+        "del \"%~f0\"\r\n"
+    )
+    with open(bat, "w", encoding="cp866") as f:
+        f.write(body)
+    # Новый exe должен стартовать «с чистого листа». Батник наследует служебные
+    # переменные PyInstaller этой сборки (_PYI_* ведут в её временную папку, которой
+    # уже нет) — с ними новый exe падает: «Failed to start embedded python interpreter!»
+    env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI_")}
+    subprocess.Popen(["cmd", "/c", bat], cwd=BASE, env=env)
+    raise SystemExit(0)
+
+
+def quiet_now(sched):
+    """Можно ли обновляться сейчас: НЕ во время сеансов (расписание CRM),
+    иначе — не в блок-окне из config. Обновление останавливает турникет,
+    поэтому массовый проход должен быть исключён."""
+    now = dt.datetime.now(dt.timezone(dt.timedelta(hours=3)))
+    sessions = sched.sessions if sched else []
+    todays = [s for s in sessions if s.get("date") == str(now.date())]
+    if todays:
+        for s in todays:
+            try:
+                start = Summary._parse(s["start_at"]) - dt.timedelta(minutes=20)
+                end = Summary._parse(s["end_at"]) + dt.timedelta(minutes=5)
+            except Exception:
+                continue
+            if start <= now <= end:
+                return False
+        return True
+    # расписание неизвестно (CRM недоступна) — страхуемся блок-окном
+    t = now.time()
+    try:
+        bf = dt.datetime.strptime(UPDATE_BLOCK_FROM, "%H:%M").time()
+        bt = dt.datetime.strptime(UPDATE_BLOCK_TO, "%H:%M").time()
+    except ValueError:
+        bf, bt = dt.time(10, 30), dt.time(22, 45)
+    return not (bf <= t <= bt)
+
+
+def watchdog_mode():
+    """Режим сторожа: запустить приложение и держать его живым весь день."""
+    wdlog("сторож запущен, поднимаю приложение | build " + BUILD)
+    start_app_process()
+    # обновление при первой загрузке (утром киоск стартует до сеансов)
+    src = find_update()
+    if src:
+        apply_update(src)
+    sched = Summary() if (CRM_URL and CRM_LOGIN and CRM_PASSWORD) else None
+    last_sched = last_check = 0.0
+    last_sync = 0.0
+    while True:
+        time.sleep(60)
+        # расписание подновляем раз в час (для окна обновлений)
+        if sched and time.time() - last_sched > 3600:
+            last_sched = time.time()
+            try:
+                sched.refresh()
+            except Exception:
+                pass
+        # авто-обновление не чаще раза в час и только вне сеансов
+        if time.time() - last_check > 3600 and quiet_now(sched):
+            last_check = time.time()
+            src = find_update()
+            if src:
+                apply_update(src)
+        if time.time() - last_sync > 600:   # логи на сервер раз в 10 минут
+            last_sync = time.time()
+            threading.Thread(target=sync_logs, daemon=True).start()
+        try:
+            alive = process_alive(int(open(PIDFILE).read().strip()))
+        except Exception:
+            alive = False
+        if not alive:
+            wdlog("приложение не отвечает — перезапускаю")
+            start_app_process()
+
+
+if __name__ == "__main__":
+    if "--summary" in sys.argv:
+        # проверка сводки без окна: печатает строки главного экрана
+        s = Summary()
+        s.refresh()
+        for ln in s.lines():
+            print(ln)
+        raise SystemExit(0)
+
+    if "--watchdog" in sys.argv:
+        watchdog_mode()
+        raise SystemExit(0)
+
+    # одна копия приложения: если уже запущено — тихо выходим
+    try:
+        old_pid = int(open(PIDFILE).read().strip())
+    except Exception:
+        old_pid = 0
+    if old_pid and old_pid != os.getpid() and process_alive(old_pid):
+        raise SystemExit("Приложение уже запущено (pid %d)" % old_pid)
+
+    # ротация журнала: за сезон scan.log не должен разрастаться
+    try:
+        if os.path.exists(LOG) and os.path.getsize(LOG) > 2_000_000:
+            old_log = LOG + ".old"
+            if os.path.exists(old_log):
+                os.remove(old_log)
+            os.rename(LOG, old_log)
+    except OSError:
+        pass
+
+    with open(PIDFILE, "w") as f:
+        f.write(str(os.getpid()))
+    try:
+        App().run()
+    finally:
+        try:
+            os.remove(PIDFILE)
+        except OSError:
+            pass
