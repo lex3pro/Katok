@@ -94,7 +94,7 @@ UPDATE_BLOCK_TO = (upd.get("block_to", fallback="22:45") if upd else "22:45").st
 
 # Номер сборки: «1.0.1» (новый формат) или «20261229-8» (старые сборки до 1.0)
 VERSION_RE = r"\d+\.\d+\.\d+|20\d{6}-\d+"
-BUILD = "1.0.2"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
+BUILD = "1.0.3"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
 DASH_H = 230            # высота списка сеансов на главном экране, px
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)
@@ -129,6 +129,8 @@ class Summary:
             urllib.request.HTTPCookieProcessor(self.jar))
         self.sessions = []          # последний успешный ответ
         self.ok = False
+        self.tried = False         # был ли хоть один запрос к CRM
+        self.ver = 0               # растёт с каждым успешным обновлением
 
     def _post(self, path, body):
         req = urllib.request.Request(
@@ -145,23 +147,35 @@ class Summary:
         """Одна попытка обновить расписание (с одним перелогином при 401)."""
         if not CRM_URL or not CRM_LOGIN or not CRM_PASSWORD:
             return  # сводка выключена: учётка не задана в config.ini
+        self.tried = True
         try:
-            r = self._post("/ops/katok/list_schedule", {"input": {"clientCalendar": True}})
-            self.sessions = r.get("output", {}).get("sessions", [])
-            self.ok = True
+            self._load()
             return
         except urllib.error.HTTPError as e:
             if e.code not in (401, 403):
                 raise
         self._login()
+        self._load()
+
+    def _load(self):
         r = self._post("/ops/katok/list_schedule", {"input": {"clientCalendar": True}})
         self.sessions = r.get("output", {}).get("sessions", [])
         self.ok = True
+        self.ver += 1
 
     # ---------- форматирование ----------
     @staticmethod
     def _parse(iso):
         return dt.datetime.fromisoformat(iso)
+
+    @staticmethod
+    def free(s):
+        """Свободные места сеанса. Их считает CRM (remaining); если не прислал —
+        ёмкость минус занято."""
+        r = s.get("remaining")
+        if isinstance(r, (int, float)) and not isinstance(r, bool):
+            return int(r)
+        return max(0, (s.get("capacity", 0) or 0) - (s.get("booked", 0) or 0))
 
     def lines(self):
         """Две строки для главного экрана."""
@@ -343,10 +357,16 @@ class App:
         self.dash_rows = []
         self.dash_count = None
         self.dash = tk.Frame(self.root, bg="#111827")
+        head_row = tk.Frame(self.dash, bg="#111827")
+        head_row.pack(fill=tk.X)
+        # текущий сеанс и свободные места — над списком, всегда видны без прокрутки
+        self.dash_now = tk.Label(
+            head_row, font=("Segoe UI", 12, "bold"), bg="#111827", fg="#4ade80", anchor="e")
+        self.dash_now.pack(side=tk.RIGHT)
         self.dash_head = tk.Label(
-            self.dash, font=("Segoe UI", 11, "bold"), bg="#111827", fg="#9ca3af",
+            head_row, font=("Segoe UI", 11, "bold"), bg="#111827", fg="#9ca3af",
             anchor="w", pady=2)
-        self.dash_head.pack(fill=tk.X)
+        self.dash_head.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.dash_body = tk.Frame(self.dash, bg="#111827")
         self.dash_canvas = tk.Canvas(
             self.dash_body, height=DASH_H, bg="#111827", highlightthickness=0, bd=0)
@@ -404,6 +424,7 @@ class App:
         self.summary = Summary()
         self.relay = Relay()
         self.last_dash = 0.0
+        self.dash_ver = -1
         if CRM_URL:
             threading.Thread(target=self.summary_loop, daemon=True).start()
 
@@ -424,7 +445,9 @@ class App:
             w.destroy()
         self.dash_rows = []
         if not self.summary.ok:
-            self.dash_head.config(text="Сводка недоступна", fg="#6b7280")
+            self.dash_head.config(text="Сводка недоступна" if self.summary.tried
+                                  else "Сеансы загружаются…", fg="#6b7280")
+            self.dash_now.config(text="")
             self.dash_body.pack_forget()
             return
         now = dt.datetime.now(dt.timezone(dt.timedelta(hours=3)))
@@ -434,6 +457,7 @@ class App:
                         key=lambda s: s.get("start_at", ""))
         if not todays:
             self.dash_head.config(text="Сегодня сеансов нет", fg="#9ca3af")
+            self.dash_now.config(text="")
             self.dash_body.pack_forget()
             return
         self.dash_head.config(text="СЕАНСЫ НА %s · %d" % (now.strftime("%d.%m"), len(todays)),
@@ -454,6 +478,18 @@ class App:
                 prev_i = i
             elif next_i is None:
                 next_i = i
+        # над списком — текущий сеанс (если идёт) или ближайший, со свободными местами
+        if cur_i is not None:
+            s = todays[cur_i]
+            self.dash_now.config(text="ИДЁТ СЕЙЧАС · свободно %d из %d" % (
+                self.summary.free(s), s.get("capacity", 0) or 0), fg="#4ade80")
+        elif next_i is not None:
+            s = todays[next_i]
+            self.dash_now.config(text="ДАЛЕЕ %s · свободно %d из %d" % (
+                s.get("start_at", "")[11:16], self.summary.free(s),
+                s.get("capacity", 0) or 0), fg="#93c5fd")
+        else:
+            self.dash_now.config(text="Сеансы на сегодня закончились", fg="#6b7280")
         for i, s in enumerate(todays):
             self._dash_row(s, spans[i], now, i, cur_i, prev_i, next_i)
         self.dash_inner.update_idletasks()
@@ -487,7 +523,8 @@ class App:
                  ).pack(side=tk.LEFT, padx=(8, 12))
         tk.Label(row, text=s.get("slotTitle", ""), font=("Segoe UI", 12, weight), bg=bg, fg=fg,
                  anchor="w").pack(side=tk.LEFT, fill=tk.X, expand=True)
-        tk.Label(row, text="куплено %d из %d" % (s.get("booked", 0) or 0, s.get("capacity", 0) or 0),
+        tk.Label(row, text="куплено %d из %d · свободно %d" % (
+                     s.get("booked", 0) or 0, s.get("capacity", 0) or 0, self.summary.free(s)),
                  font=("Segoe UI", 11), bg=bg, fg=fg, anchor="e").pack(side=tk.LEFT, padx=10)
         tk.Label(row, text=tag, font=("Segoe UI", 11, "bold"), bg=bg, fg=tagfg, width=12, anchor="e"
                  ).pack(side=tk.LEFT, padx=(0, 8))
@@ -649,9 +686,11 @@ class App:
                 self.submit(self.scans.get_nowait())
         except queue.Empty:
             pass
-        # раз в 30 с перерисовать сводку (актуальный «идёт сейчас»)
-        if self.crm_on and time.time() - self.last_dash > 30:
+        # сводка дня: сразу после новых данных из CRM, иначе раз в 30 с («идёт сейчас»)
+        if self.crm_on and (self.summary.ver != self.dash_ver
+                            or time.time() - self.last_dash > 30):
             self.last_dash = time.time()
+            self.dash_ver = self.summary.ver
             self.render_dash()
         self.root.after(100, self.poll)
 
