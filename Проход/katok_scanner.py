@@ -94,7 +94,7 @@ UPDATE_BLOCK_TO = (upd.get("block_to", fallback="22:45") if upd else "22:45").st
 
 # Номер сборки: «1.0.1» (новый формат) или «20261229-8» (старые сборки до 1.0)
 VERSION_RE = r"\d+\.\d+\.\d+|20\d{6}-\d+"
-BUILD = "1.0.3"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
+BUILD = "1.0.4"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
 DASH_H = 230            # высота списка сеансов на главном экране, px
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)
@@ -478,18 +478,13 @@ class App:
                 prev_i = i
             elif next_i is None:
                 next_i = i
-        # над списком — текущий сеанс (если идёт) или ближайший, со свободными местами
+        # над списком — только текущий сеанс со свободными местами; если сеанса нет — пусто
         if cur_i is not None:
             s = todays[cur_i]
             self.dash_now.config(text="ИДЁТ СЕЙЧАС · свободно %d из %d" % (
                 self.summary.free(s), s.get("capacity", 0) or 0), fg="#4ade80")
-        elif next_i is not None:
-            s = todays[next_i]
-            self.dash_now.config(text="ДАЛЕЕ %s · свободно %d из %d" % (
-                s.get("start_at", "")[11:16], self.summary.free(s),
-                s.get("capacity", 0) or 0), fg="#93c5fd")
         else:
-            self.dash_now.config(text="Сеансы на сегодня закончились", fg="#6b7280")
+            self.dash_now.config(text="")
         for i, s in enumerate(todays):
             self._dash_row(s, spans[i], now, i, cur_i, prev_i, next_i)
         self.dash_inner.update_idletasks()
@@ -508,8 +503,8 @@ class App:
     def _dash_row(self, s, span, now, i, cur_i, prev_i, next_i):
         if i == cur_i:
             bg, fg, weight, tag, tagfg = "#14532d", "#dcfce7", "bold", "ИДЁТ СЕЙЧАС", "#4ade80"
-        elif i == next_i:
-            bg, fg, weight, tag, tagfg = "#1e293b", "#e5e7eb", "bold", "ДАЛЕЕ", "#93c5fd"
+        elif i == next_i:  # ближайший сеанс — выделен, но без подписи
+            bg, fg, weight, tag, tagfg = "#1e293b", "#e5e7eb", "bold", "", "#e5e7eb"
         elif i == prev_i:
             bg, fg, weight, tag, tagfg = "#1f2937", "#9ca3af", "normal", "ЗАВЕРШЁН", "#6b7280"
         else:
