@@ -76,9 +76,9 @@ RELAY_BUTTON = rl.getboolean("manual_button", fallback=True) if rl else True
 HID_VID, HID_PID = 0x16C0, 0x05DF   # dcttech USBRelay4 и клоны
 
 # Удалённое обновление из GitHub. Сторож сверяет BUILD с version.txt в репозитории
-# (при запуске, дальше раз в час вне сеансов и по кнопке на экране); при отличии
-# скачивает exe из тега v<сборка>: содержимое тега не меняется, поэтому файл
-# всегда ровно тот, что объявлен в version.txt.
+# (при запуске, дальше раз в несколько часов вне сеансов и по кнопке на экране);
+# при отличии скачивает exe из тега v<сборка>: содержимое тега не меняется, поэтому
+# файл всегда ровно тот, что объявлен в version.txt.
 upd = cfg["update"] if cfg.has_section("update") else None
 UPDATE_ENABLED = upd.getboolean("enabled", fallback=True) if upd else True
 UPDATE_REPO = (upd.get("repo", fallback="lex3pro/Katok") if upd else "lex3pro/Katok").strip().strip("/")
@@ -91,10 +91,15 @@ UPDATE_TOKEN = (upd.get("token", fallback="") if upd else "").strip()
 # время, когда обновляться НЕЛЬЗЯ (если расписание CRM недоступно), чч:мм
 UPDATE_BLOCK_FROM = (upd.get("block_from", fallback="10:30") if upd else "10:30").strip()
 UPDATE_BLOCK_TO = (upd.get("block_to", fallback="22:45") if upd else "22:45").strip()
+# как часто сторож проверяет версию, часов (кроме проверки при запуске и по кнопке)
+try:
+    UPDATE_EVERY_H = max(1, upd.getint("interval_hours", fallback=3)) if upd else 3
+except ValueError:
+    UPDATE_EVERY_H = 3
 
 # Номер сборки: «1.0.1» (новый формат) или «20261229-8» (старые сборки до 1.0)
 VERSION_RE = r"\d+\.\d+\.\d+|20\d{6}-\d+"
-BUILD = "1.0.4"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
+BUILD = "1.0.5"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
 DASH_H = 230            # высота списка сеансов на главном экране, px
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)
@@ -934,7 +939,8 @@ def watchdog_mode():
     if found:
         apply_update(*found)
     sched = Summary() if (CRM_URL and CRM_LOGIN and CRM_PASSWORD) else None
-    last_sched = last_check = 0.0
+    last_sched = 0.0
+    last_check = time.time()  # при запуске уже проверили — следующая через interval_hours
     while True:
         time.sleep(60)
         # расписание подновляем раз в час (для окна обновлений)
@@ -944,8 +950,8 @@ def watchdog_mode():
                 sched.refresh()
             except Exception:
                 pass
-        # авто-обновление не чаще раза в час и только вне сеансов
-        if time.time() - last_check > 3600 and quiet_now(sched):
+        # авто-обновление раз в несколько часов и только вне сеансов
+        if time.time() - last_check > UPDATE_EVERY_H * 3600 and quiet_now(sched):
             last_check = time.time()
             info = []
             found = find_update(info)
