@@ -10,6 +10,7 @@ import configparser
 import datetime as dt
 import http.cookiejar
 import json
+import marshal
 import os
 import queue
 import re
@@ -91,7 +92,10 @@ UPDATE_TOKEN = (upd.get("token", fallback="") if upd else "").strip()
 UPDATE_BLOCK_FROM = (upd.get("block_from", fallback="10:30") if upd else "10:30").strip()
 UPDATE_BLOCK_TO = (upd.get("block_to", fallback="22:45") if upd else "22:45").strip()
 
-BUILD = "20261229-8"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
+# Номер сборки: «1.0.1» (новый формат) или «20261229-8» (старые сборки до 1.0)
+VERSION_RE = r"\d+\.\d+\.\d+|20\d{6}-\d+"
+BUILD = "20261229-9"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
+DASH_H = 230            # высота списка сеансов на главном экране, px
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)
 crm = cfg["crm"] if cfg.has_section("crm") else None
@@ -334,9 +338,30 @@ class App:
         )
         self.status.pack(expand=True, fill=tk.BOTH)
 
-        # Сводка дня (только на главном экране): плитки сеансов
-        self.tiles = tk.Frame(self.root, bg="#111827")
-        self.tiles.pack(fill=tk.X, padx=24, pady=(4, 0))
+        # Сводка дня (только на главном экране): список всех сеансов
+        self.crm_on = bool(CRM_URL and CRM_LOGIN and CRM_PASSWORD)
+        self.dash_rows = []
+        self.dash_count = None
+        self.dash = tk.Frame(self.root, bg="#111827")
+        self.dash_head = tk.Label(
+            self.dash, font=("Segoe UI", 11, "bold"), bg="#111827", fg="#9ca3af",
+            anchor="w", pady=2)
+        self.dash_head.pack(fill=tk.X)
+        self.dash_body = tk.Frame(self.dash, bg="#111827")
+        self.dash_canvas = tk.Canvas(
+            self.dash_body, height=DASH_H, bg="#111827", highlightthickness=0, bd=0)
+        self.dash_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.dash_scroll = tk.Scrollbar(
+            self.dash_body, orient=tk.VERTICAL, command=self.dash_canvas.yview,
+            width=12, bg="#1f2937", activebackground="#374151", elementborderwidth=0)
+        self.dash_canvas.configure(yscrollcommand=self.dash_scroll.set)
+        self.dash_inner = tk.Frame(self.dash_canvas, bg="#111827")
+        self._dash_win = self.dash_canvas.create_window((0, 0), window=self.dash_inner, anchor="nw")
+        self.dash_inner.bind("<Configure>", self._dash_fit)
+        self.dash_canvas.bind("<Configure>", self._dash_fit)
+        self.root.bind_all("<MouseWheel>", self._dash_wheel)
+        if self.crm_on:
+            self.dash.pack(fill=tk.X, padx=24, pady=(0, 2))
 
         # Подпись (клиент / причина / служебное)
         self.sub = tk.Label(
@@ -393,44 +418,93 @@ class App:
             time.sleep(CRM_REFRESH if self.summary.ok else 60)
 
     def render_dash(self):
-        # плитки сеансов дня
-        for w in self.tiles.winfo_children():
+        """Все сеансы дня одним списком; предыдущий, текущий и следующий подсвечены."""
+        keep_top = self.dash_canvas.yview()[0] if self.dash_rows else None
+        for w in self.dash_inner.winfo_children():
             w.destroy()
+        self.dash_rows = []
         if not self.summary.ok:
+            self.dash_head.config(text="Сводка недоступна", fg="#6b7280")
+            self.dash_body.pack_forget()
             return
         now = dt.datetime.now(dt.timezone(dt.timedelta(hours=3)))
-        todays = [s for s in self.summary.sessions
-                  if s.get("date") == str(now.date())
-                  and s.get("status") != "katok__sess_cancelled"]
-        todays.sort(key=lambda s: s.get("start_at", ""))
-        for s in todays:
+        todays = sorted((s for s in self.summary.sessions
+                         if s.get("date") == str(now.date())
+                         and s.get("status") != "katok__sess_cancelled"),
+                        key=lambda s: s.get("start_at", ""))
+        if not todays:
+            self.dash_head.config(text="Сегодня сеансов нет", fg="#9ca3af")
+            self.dash_body.pack_forget()
+            return
+        self.dash_head.config(text="СЕАНСЫ НА %s · %d" % (now.strftime("%d.%m"), len(todays)),
+                              fg="#9ca3af")
+        self.dash_body.pack(fill=tk.X)
+        cur_i = prev_i = next_i = None
+        spans = []
+        for i, s in enumerate(todays):
             try:
-                start = self.summary._parse(s["start_at"])
-                end = self.summary._parse(s["end_at"])
+                start, end = self.summary._parse(s["start_at"]), self.summary._parse(s["end_at"])
             except Exception:
+                spans.append(None)
                 continue
-            cur = start <= now < end
-            past = now >= end
-            if cur:
-                border, bg, fg = "#22c55e", "#14532d", "#dcfce7"
-            elif past:
-                border, bg, fg = "#111827", "#1f2937", "#6b7280"
-            else:
-                border, bg, fg = "#1f2937", "#1f2937", "#e5e7eb"
-            title = s.get("slotTitle", "")
-            if cur:
-                title += "   ·   ИДЁТ СЕЙЧАС"
-            outer = tk.Frame(self.tiles, bg=border)
-            inner = tk.Frame(outer, bg=bg)
-            top = tk.Label(inner, text=title, font=("Segoe UI", 14, "bold"),
-                           bg=bg, fg=fg, anchor="w")
-            top.pack(fill=tk.X, padx=14, pady=(7, 0))
-            cnt = tk.Label(
-                inner, text="куплено %d из %d" % (s.get("booked", 0), s.get("capacity", 0)),
-                font=("Segoe UI", 11), bg=bg, fg=fg, anchor="w")
-            cnt.pack(fill=tk.X, padx=14, pady=(0, 7))
-            inner.pack(fill=tk.X, padx=2, pady=2)
-            outer.pack(fill=tk.X, pady=3)
+            spans.append((start, end))
+            if start <= now < end:
+                cur_i = i
+            elif end <= now:
+                prev_i = i
+            elif next_i is None:
+                next_i = i
+        for i, s in enumerate(todays):
+            self._dash_row(s, spans[i], now, i, cur_i, prev_i, next_i)
+        self.dash_inner.update_idletasks()
+        self._dash_fit()
+        # список не менялся — держим прокрутку где была; иначе показываем текущий
+        if keep_top is not None and len(todays) == self.dash_count:
+            self.dash_canvas.yview_moveto(keep_top)
+        else:
+            self.dash_count = len(todays)
+            focus = cur_i if cur_i is not None else next_i
+            if focus is not None and self.dash_rows:
+                row_h = self.dash_rows[0].winfo_height() or 26
+                self.dash_canvas.yview_moveto(max(0.0, (focus - 2) * row_h / max(
+                    self.dash_inner.winfo_reqheight(), 1)))
+
+    def _dash_row(self, s, span, now, i, cur_i, prev_i, next_i):
+        if i == cur_i:
+            bg, fg, weight, tag, tagfg = "#14532d", "#dcfce7", "bold", "ИДЁТ СЕЙЧАС", "#4ade80"
+        elif i == next_i:
+            bg, fg, weight, tag, tagfg = "#1e293b", "#e5e7eb", "bold", "ДАЛЕЕ", "#93c5fd"
+        elif i == prev_i:
+            bg, fg, weight, tag, tagfg = "#1f2937", "#9ca3af", "normal", "ЗАВЕРШЁН", "#6b7280"
+        else:
+            past = bool(span) and span[1] <= now
+            bg, fg, weight = "#111827", ("#4b5563" if past else "#9ca3af"), "normal"
+            tag, tagfg = "", fg
+        row = tk.Frame(self.dash_inner, bg=bg)
+        row.pack(fill=tk.X, pady=1)
+        tk.Label(row, text="%s–%s" % (s.get("start_at", "")[11:16], s.get("end_at", "")[11:16]),
+                 font=("Segoe UI", 12, weight), bg=bg, fg=fg, width=12, anchor="w"
+                 ).pack(side=tk.LEFT, padx=(8, 12))
+        tk.Label(row, text=s.get("slotTitle", ""), font=("Segoe UI", 12, weight), bg=bg, fg=fg,
+                 anchor="w").pack(side=tk.LEFT, fill=tk.X, expand=True)
+        tk.Label(row, text="куплено %d из %d" % (s.get("booked", 0) or 0, s.get("capacity", 0) or 0),
+                 font=("Segoe UI", 11), bg=bg, fg=fg, anchor="e").pack(side=tk.LEFT, padx=10)
+        tk.Label(row, text=tag, font=("Segoe UI", 11, "bold"), bg=bg, fg=tagfg, width=12, anchor="e"
+                 ).pack(side=tk.LEFT, padx=(0, 8))
+        self.dash_rows.append(row)
+
+    def _dash_fit(self, _event=None):
+        self.dash_canvas.configure(scrollregion=self.dash_canvas.bbox("all"))
+        self.dash_canvas.itemconfigure(self._dash_win, width=self.dash_canvas.winfo_width())
+        if self.dash_inner.winfo_reqheight() > self.dash_canvas.winfo_height():
+            if not self.dash_scroll.winfo_ismapped():
+                self.dash_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        else:
+            self.dash_scroll.pack_forget()
+
+    def _dash_wheel(self, event):
+        if self.dash_body.winfo_ismapped():
+            self.dash_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
 
     # ---------- COM-порт сканера ----------
     def serial_reader(self):
@@ -570,7 +644,7 @@ class App:
         except queue.Empty:
             pass
         # раз в 30 с перерисовать сводку (актуальный «идёт сейчас»)
-        if self.summary.ok and time.time() - self.last_dash > 30:
+        if self.crm_on and time.time() - self.last_dash > 30:
             self.last_dash = time.time()
             self.render_dash()
         self.root.after(100, self.poll)
@@ -611,8 +685,9 @@ class App:
     def close_gate(self):
         self.gate.config(text="ТУРНИКЕТ:  ЗАКРЫТ", bg="#374151", fg="#e5e7eb")
         self.show("СКАННИРУЙТЕ\nQR-КОД", "Поднесите билет к сканеру", "#111827", "#e5e7eb")
-        # вернуть сводку дня на главный экран (sub переупаковываем после неё)
-        self.tiles.pack(fill=tk.X, padx=24, pady=(4, 0))
+        # вернуть сеансы дня на главный экран (sub переупаковываем после них)
+        if self.crm_on:
+            self.dash.pack(fill=tk.X, padx=24, pady=(0, 2))
         self.sub.pack(fill=tk.X, pady=8)
         self.render_dash()
 
@@ -622,8 +697,8 @@ class App:
         self.sub.config(text=sub, bg=bg, fg=fg)
         self.root.configure(bg=bg)
         self.build_lbl.config(bg=bg)
-        # на экранах вердикта сводка не нужна
-        self.tiles.pack_forget()
+        # на экранах вердикта список сеансов не нужен
+        self.dash.pack_forget()
 
     def keep_focus(self):
         # Окно всегда поверх и фокус в поле сканера
@@ -681,7 +756,7 @@ def find_update():
             remote = r.read(100).decode("utf-8", "replace").strip()
     except Exception:
         return None  # GitHub недоступен — попробуем в следующий раз
-    if re.fullmatch(r"20\d{6}-\d+", remote) and remote != BUILD:
+    if re.fullmatch(VERSION_RE, remote) and remote != BUILD:
         return raw_url("v" + remote, UPDATE_PATH, UPDATE_EXE), remote
     return None
 
@@ -717,8 +792,10 @@ def exe_build(path):
                 raw = data[len(data) - pkg + off:len(data) - pkg + off + clen]
                 if cflag:
                     raw = zlib.decompress(raw)
-                m = re.search(rb"20\d{6}-\d+", raw)
-                return m.group(0).decode() if m else None
+                for c in marshal.loads(raw).co_consts:
+                    if isinstance(c, str) and re.fullmatch(VERSION_RE, c):
+                        return c
+                return None
             p += size
     except Exception:
         return None

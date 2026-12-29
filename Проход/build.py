@@ -14,6 +14,7 @@ import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME = "katok-scanner"
+VERSION_RE = r"\d+\.\d+\.\d+|20\d{6}-\d+"     # «1.0.1» или старый формат «20261229-8»
 
 
 def exe_ok(path):
@@ -29,6 +30,7 @@ def exe_ok(path):
 def exe_build(path):
     """Номер сборки, зашитый в exe (константа BUILD внутри katok_scanner), или None."""
     try:
+        import marshal
         with open(path, "rb") as f:
             data = f.read()
         i = data.rfind(b"MEI\x0c\x0b\x0a\x0b\x0e")
@@ -43,8 +45,10 @@ def exe_build(path):
                 raw = data[len(data) - pkg + off:len(data) - pkg + off + clen]
                 if cflag:
                     raw = zlib.decompress(raw)
-                m = re.search(rb"20\d{6}-\d+", raw)
-                return m.group(0).decode() if m else None
+                for c in marshal.loads(raw).co_consts:
+                    if isinstance(c, str) and re.fullmatch(VERSION_RE, c):
+                        return c
+                return None
             p += size
     except Exception:
         return None
