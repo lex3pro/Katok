@@ -49,7 +49,7 @@ def main():
         raise SystemExit("git push не удался")
     print("Опубликована сборка", build)
     print("  https://github.com/lex3pro/Katok/releases/tag/" + tag)
-    print("  Киоски подхватят её: при включении, раз в час вне сеансов или по кнопке.")
+    print("  Киоски подхватят её: при включении, дальше раз в несколько часов вне сеансов или по кнопке.")
 
 
 if __name__ == "__main__":
