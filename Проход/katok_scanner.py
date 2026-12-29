@@ -94,7 +94,7 @@ UPDATE_BLOCK_TO = (upd.get("block_to", fallback="22:45") if upd else "22:45").st
 
 # Номер сборки: «1.0.1» (новый формат) или «20261229-8» (старые сборки до 1.0)
 VERSION_RE = r"\d+\.\d+\.\d+|20\d{6}-\d+"
-BUILD = "20261229-9"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
+BUILD = "1.0.1"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
 DASH_H = 230            # высота списка сеансов на главном экране, px
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)
@@ -540,10 +540,11 @@ class App:
         threading.Thread(target=self._do_check_update, daemon=True).start()
 
     def _do_check_update(self):
+        info = []
         try:
-            found = find_update()
-        except Exception:
-            found = None
+            found = find_update(info)
+        except Exception as e:
+            found, info = None, [repr(e)[:160]]
         if found:
             log("ОБНОВЛЕНИЕ: запущено вручную (кнопка)")
             self.root.after(0, lambda: self.upd_btn.config(
@@ -551,8 +552,13 @@ class App:
             time.sleep(1.5)
             apply_update(*found)   # батник перезапустит всё сам
             return
-        self.root.after(0, lambda: self.upd_btn.config(text="✓ ВЕРСИЯ АКТУАЛЬНА", state="normal"))
-        self.root.after(3200, lambda: self.upd_btn.config(
+        if info and info[0]:
+            log("ОБНОВЛЕНИЕ: проверка не удалась — " + info[0])
+            self.root.after(0, lambda: self.upd_btn.config(
+                text="✗ НЕ УДАЛОСЬ ПРОВЕРИТЬ: НЕТ СВЯЗИ С GITHUB", state="normal"))
+        else:
+            self.root.after(0, lambda: self.upd_btn.config(text="✓ ВЕРСИЯ АКТУАЛЬНА", state="normal"))
+        self.root.after(6500, lambda: self.upd_btn.config(
             text="⟳ ПРОВЕРИТЬ ОБНОВЛЕНИЕ", state="normal"))
 
     # ---------- ручное открытие ----------
@@ -735,8 +741,22 @@ def http_get(url, timeout):
     return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout)
 
 
-def find_update():
-    """Новая версия: (откуда брать, номер сборки) или None.
+def remote_version():
+    """Номер сборки в version.txt на ветке GitHub: (номер, None) или (None, причина)."""
+    try:
+        with http_get(raw_url(UPDATE_BRANCH, UPDATE_PATH, "version.txt")
+                      + "?t=" + str(int(time.time())), 20) as r:
+            remote = r.read(100).decode("utf-8", "replace").strip()
+    except Exception as e:
+        return None, repr(e)[:160]
+    if re.fullmatch(VERSION_RE, remote):
+        return remote, None
+    return None, "в version.txt на GitHub не номер сборки: %r" % remote[:40]
+
+
+def find_update(info=None):
+    """Новая версия: (откуда брать, номер сборки) или None. Если проверить не
+    удалось, причина попадает в список info — для подсказки на экране и журнала.
     Источники — флешка (папка updates рядом с exe) и GitHub (version.txt на ветке)."""
     if not getattr(sys, "frozen", False) or not UPDATE_ENABLED:
         return None
@@ -750,13 +770,10 @@ def find_update():
     # GitHub: version.txt на ветке; параметр в адресе — чтобы CDN не подсунул старое
     if not UPDATE_REPO:
         return None
-    try:
-        with http_get(raw_url(UPDATE_BRANCH, UPDATE_PATH, "version.txt")
-                      + "?t=" + str(int(time.time())), 20) as r:
-            remote = r.read(100).decode("utf-8", "replace").strip()
-    except Exception:
-        return None  # GitHub недоступен — попробуем в следующий раз
-    if re.fullmatch(VERSION_RE, remote) and remote != BUILD:
+    remote, err = remote_version()
+    if info is not None:
+        info.append(err)
+    if remote and remote != BUILD:
         return raw_url("v" + remote, UPDATE_PATH, UPDATE_EXE), remote
     return None
 
@@ -876,7 +893,10 @@ def watchdog_mode():
     wdlog("сторож запущен, поднимаю приложение | build " + BUILD)
     start_app_process()
     # обновление при первой загрузке (утром киоск стартует до сеансов)
-    found = find_update()
+    info = []
+    found = find_update(info)
+    if info and info[0]:
+        wdlog("ОБНОВЛЕНИЕ: не удалось проверить — " + info[0])
     if found:
         apply_update(*found)
     sched = Summary() if (CRM_URL and CRM_LOGIN and CRM_PASSWORD) else None
@@ -893,7 +913,10 @@ def watchdog_mode():
         # авто-обновление не чаще раза в час и только вне сеансов
         if time.time() - last_check > 3600 and quiet_now(sched):
             last_check = time.time()
-            found = find_update()
+            info = []
+            found = find_update(info)
+            if info and info[0]:
+                wdlog("ОБНОВЛЕНИЕ: не удалось проверить — " + info[0])
             if found:
                 apply_update(*found)
         try:
