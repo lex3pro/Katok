@@ -91,7 +91,7 @@ UPDATE_TOKEN = (upd.get("token", fallback="") if upd else "").strip()
 UPDATE_BLOCK_FROM = (upd.get("block_from", fallback="10:30") if upd else "10:30").strip()
 UPDATE_BLOCK_TO = (upd.get("block_to", fallback="22:45") if upd else "22:45").strip()
 
-BUILD = "20261229-7"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
+BUILD = "20261229-8"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)
 crm = cfg["crm"] if cfg.has_section("crm") else None
