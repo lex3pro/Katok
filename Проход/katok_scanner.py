@@ -47,6 +47,13 @@ def process_alive(pid):
     return False
 
 
+def key_ok():
+    """Ключ сканера вписан по-настоящему: непустой и без кириллицы.
+    Шаблон из config.ini.example («ВПИСАТЬ_КЛЮЧ_СКАНЕРА») ломает HTTP-заголовок."""
+    k = (API_KEY or "").strip()
+    return bool(k) and k.isascii() and "ВПИСАТЬ" not in k.upper()
+
+
 def http_opener(cookie_jar=None):
     """Свежий открыватель для одного запроса.
 
@@ -114,7 +121,7 @@ except ValueError:
 
 # Номер сборки: «1.0.1» (новый формат) или «20261229-8» (старые сборки до 1.0)
 VERSION_RE = r"\d+\.\d+\.\d+|20\d{6}-\d+"
-BUILD = "1.0.7"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
+BUILD = "1.0.8"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
 DASH_H = 230            # высота списка сеансов на главном экране, px
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)
@@ -128,6 +135,7 @@ CRM_ORIGIN = CRM_URL.rsplit("/api", 1)[0] if CRM_URL else ""
 # Причины отказа → текст на экране
 REASONS = {
     "ALREADY_USED": "БИЛЕТ УЖЕ ИСПОЛЬЗОВАН",
+    "NO_KEY": "СКАНЕР НЕ НАСТРОЕН: в config.ini не вписан api_key",
     "REFUNDED": "БИЛЕТ АННУЛИРОВАН / НЕ ОПЛАЧЕН",
     "INVALID_SIGNATURE": "QR НЕ РАСПОЗНАН (чужой или повреждён)",
     "UNAUTHORIZED": "КЛЮЧ СКАНЕРА НЕ ПРИНЯТ — проверь config.ini",
@@ -447,6 +455,15 @@ class App:
         if CRM_URL:
             threading.Thread(target=self.summary_loop, daemon=True).start()
 
+        # ключ сканера не вписан — предупредить сразу, а не при первом скане
+        if not key_ok():
+            self.show(
+                "СКАНЕР НЕ НАСТРОЕН",
+                "В config.ini рядом с программой не вписан api_key.\n"
+                "Впишите ключ и перезапустите программу. Ручное открытие работает.",
+                "#713f12", "#fde68a",
+            )
+
     # ---------- сводка дня ----------
     def summary_loop(self):
         while True:
@@ -663,6 +680,10 @@ class App:
             self.submit(self.pending.pop(0))
 
     def worker(self, token):
+        if not key_ok():
+            # не ходим в сеть с недонастроенным ключом: честная причина на экране
+            self.q.put(("done", token, {"status": "ERROR", "reason": "NO_KEY"}))
+            return
         last_err = None
         for attempt in (1, 2):  # один автоповтор при сбое сети
             try:
