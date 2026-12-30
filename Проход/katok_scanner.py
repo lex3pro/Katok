@@ -42,7 +42,7 @@ def process_alive(pid):
     SYNCHRONIZE = 0x00100000
     h = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, 0, pid)
     if h:
-        ctypes.windll.kernel32.CloseProcess(h)
+        ctypes.windll.kernel32.CloseHandle(h)
         return True
     return False
 
@@ -121,7 +121,7 @@ except ValueError:
 
 # Номер сборки: «1.0.1» (новый формат) или «20261229-8» (старые сборки до 1.0)
 VERSION_RE = r"\d+\.\d+\.\d+|20\d{6}-\d+"
-BUILD = "1.0.8"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
+BUILD = "1.0.9"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
 DASH_H = 230            # высота списка сеансов на главном экране, px
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)
