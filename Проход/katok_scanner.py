@@ -114,7 +114,7 @@ except ValueError:
 
 # Номер сборки: «1.0.1» (новый формат) или «20261229-8» (старые сборки до 1.0)
 VERSION_RE = r"\d+\.\d+\.\d+|20\d{6}-\d+"
-BUILD = "1.0.6"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
+BUILD = "1.0.7"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
 DASH_H = 230            # высота списка сеансов на главном экране, px
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)
@@ -341,6 +341,7 @@ class App:
     def __init__(self):
         self.q = queue.Queue()
         self.scans = queue.Queue()  # токены из COM-порта
+        self.pending = []           # QR, отсканированные во время чужой проверки
         self.busy = False
 
         self.root = tk.Tk()
@@ -637,7 +638,11 @@ class App:
         if not token:
             return
         if self.busy:
-            log("IGNORED (идёт проверка предыдущего): " + token[:20] + "…")
+            # толпа: не теряем билет, а ставим в очередь — проверим сразу
+            # после предыдущего (очередь короткая, лишнее выкидываем)
+            if token not in self.pending:
+                self.pending.append(token)
+                log("В ОЧЕРЕДЬ (место %d): %s…" % (len(self.pending), token[:20]))
             return
         # отменяем незавершённые таймеры прошлого вердикта
         for job in ("gate_job", "reset_job"):
@@ -651,6 +656,11 @@ class App:
         self.busy = True
         self.show("ПРОВЕРКА…", token[:20] + "…", "#713f12", "#fde68a")
         threading.Thread(target=self.worker, args=(token,), daemon=True).start()
+
+    def next_pending(self):
+        """После вердикта — сразу проверяем следующий билет из очереди, если есть."""
+        if self.pending and not self.busy:
+            self.submit(self.pending.pop(0))
 
     def worker(self, token):
         last_err = None
@@ -729,6 +739,7 @@ class App:
             self.gate.config(text="ТУРНИКЕТ:  ЗАКРЫТ", bg="#374151", fg="#e5e7eb")
             # автосброс отказа на главный экран
             self.reset_job = self.root.after(int(RESET_SEC * 1000), self.close_gate)
+        self.next_pending()
 
     def on_net(self, token, err):
         self.busy = False
@@ -741,6 +752,7 @@ class App:
         )
         # вернуться на главный экран самим, а не висеть до следующего скана
         self.reset_job = self.root.after(int(RESET_SEC * 1000), self.close_gate)
+        self.next_pending()
 
     def close_gate(self):
         self.gate.config(text="ТУРНИКЕТ:  ЗАКРЫТ", bg="#374151", fg="#e5e7eb")
