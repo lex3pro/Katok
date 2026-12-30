@@ -42,9 +42,24 @@ def process_alive(pid):
     SYNCHRONIZE = 0x00100000
     h = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, 0, pid)
     if h:
-        ctypes.windll.kernel32.CloseHandle(h)
+        ctypes.windll.kernel32.CloseProcess(h)
         return True
     return False
+
+
+def http_opener(cookie_jar=None):
+    """Свежий открыватель для одного запроса.
+
+    Нельзя пользоваться общим urlopen(): он один раз запоминает настройки
+    прокси Windows. Если киоск включился до появления интернета, опрос
+    прокси в этот момент даёт мусор, он застревает — и дальше все запросы
+    падают до перезапуска, хотя интернет уже есть. Новый открыватель на
+    каждый запрос заново смотрит текущие настройки.
+    """
+    handlers = []
+    if cookie_jar is not None:
+        handlers.append(urllib.request.HTTPCookieProcessor(cookie_jar))
+    return urllib.request.build_opener(*handlers)
 
 cfg = configparser.ConfigParser()
 # utf-8-sig: файл мог быть перезаписан PowerShell-установщиком (BOM) — читаем оба варианта
@@ -99,7 +114,7 @@ except ValueError:
 
 # Номер сборки: «1.0.1» (новый формат) или «20261229-8» (старые сборки до 1.0)
 VERSION_RE = r"\d+\.\d+\.\d+|20\d{6}-\d+"
-BUILD = "1.0.5"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
+BUILD = "1.0.6"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
 DASH_H = 230            # высота списка сеансов на главном экране, px
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)
@@ -130,8 +145,6 @@ class Summary:
 
     def __init__(self):
         self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(self.jar))
         self.sessions = []          # последний успешный ответ
         self.ok = False
         self.tried = False         # был ли хоть один запрос к CRM
@@ -142,7 +155,7 @@ class Summary:
             CRM_URL + path, data=json.dumps(body).encode("utf-8"),
             headers={"Content-Type": "application/json", "Origin": CRM_ORIGIN},
             method="POST")
-        with self.opener.open(req, timeout=15) as r:
+        with http_opener(self.jar).open(req, timeout=15) as r:
             return json.loads(r.read().decode("utf-8"))
 
     def _login(self):
@@ -652,7 +665,7 @@ class App:
                     },
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                with http_opener().open(req, timeout=TIMEOUT) as r:
                     data = json.loads(r.read().decode("utf-8"))
                 self.q.put(("done", token, data))
                 return
@@ -726,6 +739,8 @@ class App:
             "Проверь интернет и повтори скан. Проход — вручную.",
             "#1e3a8a", "#bfdbfe",
         )
+        # вернуться на главный экран самим, а не висеть до следующего скана
+        self.reset_job = self.root.after(int(RESET_SEC * 1000), self.close_gate)
 
     def close_gate(self):
         self.gate.config(text="ТУРНИКЕТ:  ЗАКРЫТ", bg="#374151", fg="#e5e7eb")
@@ -777,7 +792,7 @@ def http_get(url, timeout):
     headers = {"User-Agent": "katok-scanner/" + BUILD}
     if UPDATE_TOKEN:
         headers["Authorization"] = "Bearer " + UPDATE_TOKEN
-    return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout)
+    return http_opener().open(urllib.request.Request(url, headers=headers), timeout=timeout)
 
 
 def remote_version():
