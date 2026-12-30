@@ -115,13 +115,13 @@ UPDATE_BLOCK_FROM = (upd.get("block_from", fallback="10:30") if upd else "10:30"
 UPDATE_BLOCK_TO = (upd.get("block_to", fallback="22:45") if upd else "22:45").strip()
 # как часто сторож проверяет версию, часов (кроме проверки при запуске и по кнопке)
 try:
-    UPDATE_EVERY_H = max(1, upd.getint("interval_hours", fallback=3)) if upd else 3
+    UPDATE_EVERY_H = max(1, upd.getint("interval_hours", fallback=1)) if upd else 1
 except ValueError:
-    UPDATE_EVERY_H = 3
+    UPDATE_EVERY_H = 1
 
 # Номер сборки: «1.0.1» (новый формат) или «20261229-8» (старые сборки до 1.0)
 VERSION_RE = r"\d+\.\d+\.\d+|20\d{6}-\d+"
-BUILD = "1.0.10"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
+BUILD = "1.0.11"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
 DASH_H = 230            # высота списка сеансов на главном экране, px
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)

@@ -64,4 +64,4 @@ token =
 block_from = 10:30
 block_to = 22:45
 # Как часто проверять версию (кроме проверки при запуске и по кнопке), часов
-interval_hours = 3
+interval_hours = 1
