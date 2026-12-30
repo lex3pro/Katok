@@ -121,7 +121,7 @@ except ValueError:
 
 # Номер сборки: «1.0.1» (новый формат) или «20261229-8» (старые сборки до 1.0)
 VERSION_RE = r"\d+\.\d+\.\d+|20\d{6}-\d+"
-BUILD = "1.0.9"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
+BUILD = "1.0.10"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
 DASH_H = 230            # высота списка сеансов на главном экране, px
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)
@@ -538,14 +538,14 @@ class App:
 
     def _dash_row(self, s, span, now, i, cur_i, prev_i, next_i):
         if i == cur_i:
+            # подсвечивается только сеанс, который идёт прямо сейчас
             bg, fg, weight, tag, tagfg = "#14532d", "#dcfce7", "bold", "ИДЁТ СЕЙЧАС", "#4ade80"
-        elif i == next_i:  # ближайший сеанс — выделен, но без подписи
-            bg, fg, weight, tag, tagfg = "#1e293b", "#e5e7eb", "bold", "", "#e5e7eb"
-        elif i == prev_i:
-            bg, fg, weight, tag, tagfg = "#1f2937", "#9ca3af", "normal", "ЗАВЕРШЁН", "#6b7280"
         else:
+            # ближайший будущий — жирным; прошедшие и далёкие — серыми, без подписей
+            upcoming = bool(span) and span[0] > now and i == next_i
             past = bool(span) and span[1] <= now
-            bg, fg, weight = "#111827", ("#4b5563" if past else "#9ca3af"), "normal"
+            bg, fg = "#111827", ("#4b5563" if past else "#9ca3af")
+            weight = "bold" if upcoming else "normal"
             tag, tagfg = "", fg
         row = tk.Frame(self.dash_inner, bg=bg)
         row.pack(fill=tk.X, pady=1)
