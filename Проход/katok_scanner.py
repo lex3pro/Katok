@@ -121,7 +121,7 @@ except ValueError:
 
 # Номер сборки: «1.0.1» (новый формат) или «20261229-8» (старые сборки до 1.0)
 VERSION_RE = r"\d+\.\d+\.\d+|20\d{6}-\d+"
-BUILD = "1.0.11"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
+BUILD = "1.0.12"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
 DASH_H = 230            # высота списка сеансов на главном экране, px
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)
@@ -345,6 +345,77 @@ def beep_net():
         pass
 
 
+def daily_report(summary, day=None):
+    """Продажи за день по способам оплаты: сайт, терминал, наличные.
+
+    Берём платежи, ПРОВЕДЁННЫЕ в этот день (не по дате сеанса). Способ
+    оплаты узнаём по счёту, на который упал платёж. Возвращает (текст, ошибка).
+    Всё забирается тремя запросами (счета, платежи, заказы) — около 2 секунд.
+    """
+    if not (summary.ok or summary.tried):
+        return "", "нет связи с CRM (сводка недоступна)"
+    msk = dt.timezone(dt.timedelta(hours=3))
+    if day is None:
+        day = dt.datetime.now(msk).date()
+    since = dt.datetime.combine(day - dt.timedelta(days=1), dt.time(0), tzinfo=dt.timezone.utc)
+
+    acct = {}
+    r = summary._post("/objects/account/records/query", {"where": [], "limit": 100})
+    for it in r.get("items", []):
+        v = it.get("values") or {}
+        acct[it.get("id")] = (v.get("title") or "", v.get("account_role") or "")
+
+    def kind_of(account_id):
+        title, role = acct.get(account_id, ("", ""))
+        low = title.lower()
+        if role == "role_online":
+            return "сайт"
+        if "терминал" in low or "эквайр" in low:
+            return "терминал"
+        return "наличные"
+
+    # заказы катка (для числа билетов и названия сеанса)
+    r = summary._post("/objects/deal/records/query",
+                      {"where": [{"field": "katok__qty", "op": "gt", "value": 0}], "limit": 500})
+    deals = {}
+    for it in r.get("items", []):
+        v = it.get("values") or {}
+        deals[it.get("id")] = (int(v.get("katok__qty") or 0), v.get("title") or "")
+
+    # проведённые платежи за последние сутки и текущий день
+    r = summary._post("/objects/transaction/records/query", {
+        "where": [{"field": "paid_at", "op": "gte", "value": since.strftime("%Y-%m-%dT%H:%M:%S.000000Z")},
+                  {"field": "status", "op": "eq", "value": "trx_done"}],
+        "limit": 500})
+    rows, total = [], {"сайт": [0, 0], "терминал": [0, 0], "наличные": [0, 0]}
+    for t in r.get("items", []):
+        tv = t.get("values") or {}
+        deal_id = tv.get("deal")
+        if deal_id not in deals:
+            continue  # не заказ катка
+        when = Summary._parse(tv["paid_at"]).astimezone(msk) if tv.get("paid_at") else None
+        if when is None or when.date() != day:
+            continue
+        kind = kind_of(tv.get("account"))
+        qty, title = deals[deal_id]
+        amount = float((tv.get("amount") or {}).get("value") or 0)
+        total[kind][0] += qty
+        total[kind][1] += amount
+        rows.append((when.strftime("%H:%M"), kind, qty, amount, title))
+    if not rows:
+        return ("ОТЧЁТ ЗА %s\n\nПродаж за этот день нет." % day.strftime("%d.%m.%Y")), ""
+    head = "ОТЧЁТ ЗА %s\n" % day.strftime("%d.%m.%Y")
+    head += "покупок: %d · билетов: %d · сумма: %.0f ₽\n\n" % (
+        len(rows), sum(n for n, _ in total.values()), sum(a for _, a in total.values()))
+    for kind in ("сайт", "терминал", "наличные"):
+        n, a = total[kind]
+        head += "%-10s билетов %4d   %8.0f ₽\n" % (kind, n, a)
+    lines = head + "\n--- покупки (по времени оплаты) ---\n"
+    for hm, kind, qty, amount, title in sorted(rows):
+        lines += "%s  %-9s %2d бил.  %6.0f ₽  %s\n" % (hm, kind, qty, amount, title.replace("Каток ", ""))
+    return lines, ""
+
+
 class App:
     def __init__(self):
         self.q = queue.Queue()
@@ -440,6 +511,15 @@ class App:
             bg="#1f2937", fg="#6b7280", activebackground="#374151",
             activeforeground="#e5e7eb", bd=0, pady=5, cursor="hand2")
         self.upd_btn.pack(side=tk.BOTTOM, fill=tk.X)
+
+        # Отчёт за день (продажи из CRM: сайт, терминал, наличные)
+        self.rep_btn = tk.Button(
+            self.root, text="▮ ОТЧЁТ ЗА ДЕНЬ",
+            command=self.report_click, font=("Segoe UI", 10, "bold"),
+            bg="#1f2937", fg="#9ca3af", activebackground="#374151",
+            activeforeground="#e5e7eb", bd=0, pady=6, cursor="hand2")
+        self.rep_btn.pack(side=tk.BOTTOM, fill=tk.X)
+        self.rep_win = None
 
         self.root.after(250, self.keep_focus)
         self.root.after(100, self.poll)
@@ -794,13 +874,59 @@ class App:
         self.dash.pack_forget()
 
     def keep_focus(self):
-        # Окно всегда поверх и фокус в поле сканера
-        if self.root.focus_displayof() is None or True:
+        # Окно всегда поверх и фокус в поле сканера (окно отчёта не трогаем)
+        if not (self.rep_win is not None and self.rep_win.winfo_exists()):
             try:
                 self.entry.focus_set()
             except tk.TclError:
                 pass
         self.root.after(250, self.keep_focus)
+
+    # ---------- отчёт за день ----------
+    def report_click(self):
+        # повторное нажатие — обновить отчёт заново
+        if self.rep_win is not None and self.rep_win.winfo_exists():
+            self.rep_win.destroy()
+        self.rep_win = tk.Toplevel(self.root)
+        self.rep_win.title("Каток — отчёт за день")
+        self.rep_win.configure(bg="#111827")
+        self.rep_win.geometry("1000x650")
+        self.rep_win.attributes("-topmost", True)
+        self.rep_lbl = tk.Label(
+            self.rep_win, text="ОТЧЁТ ЗА ДЕНЬ\n\nСобираю продажи из CRM…", font=("Segoe UI", 16, "bold"),
+            bg="#111827", fg="#e5e7eb", justify=tk.LEFT, anchor="nw", padx=24, pady=20)
+        self.rep_lbl.pack(fill=tk.BOTH, expand=True)
+        self.rep_win.protocol("WM_DELETE_WINDOW", self.rep_close)
+        threading.Thread(target=self._report_worker, daemon=True).start()
+
+    def rep_close(self):
+        if self.rep_win is not None and self.rep_win.winfo_exists():
+            self.rep_win.destroy()
+
+    def _report_worker(self):
+        try:
+            text, err = daily_report(self.summary)
+        except Exception as e:
+            text, err = "", repr(e)
+        self.root.after(0, self._report_show, text, err)
+
+    def _report_show(self, text, err):
+        if self.rep_win is None or not self.rep_win.winfo_exists():
+            return
+        if err:
+            self.rep_lbl.config(text="ОТЧЁТ ЗА ДЕНЬ\n\nНе получилось: " + err, fg="#fecaca")
+            return
+        body = tk.Frame(self.rep_win, bg="#111827")
+        body.pack(fill=tk.BOTH, expand=True)
+        txt = tk.Text(body, font=("Consolas", 11), bg="#111827", fg="#e5e7eb",
+                      insertbackground="#e5e7eb", wrap="none", bd=0, padx=20, pady=4)
+        sb = tk.Scrollbar(body, orient=tk.VERTICAL, command=txt.yview, bg="#1f2937")
+        txt.configure(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        txt.insert("1.0", text)
+        txt.configure(state="disabled")
+        self.rep_lbl.pack_forget()
 
     def run(self):
         log("=== приложение запущено | " + URL + " ===")
@@ -1024,6 +1150,16 @@ if __name__ == "__main__":
         for ln in s.lines():
             print(ln)
         raise SystemExit(0)
+
+    if "--report" in sys.argv:
+        # отчёт за день без окна (дата: --report 2027-01-01)
+        s = Summary()
+        s.refresh()
+        i = sys.argv.index("--report")
+        d = dt.date.fromisoformat(sys.argv[i + 1]) if len(sys.argv) > i + 1 else None
+        text, err = daily_report(s, d)
+        print(text if not err else "ОШИБКА: " + err)
+        raise SystemExit(1 if err else 0)
 
     if "--watchdog" in sys.argv:
         watchdog_mode()
