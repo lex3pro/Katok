@@ -121,7 +121,7 @@ except ValueError:
 
 # Номер сборки: «1.0.1» (новый формат) или «20261229-8» (старые сборки до 1.0)
 VERSION_RE = r"\d+\.\d+\.\d+|20\d{6}-\d+"
-BUILD = "1.0.12"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
+BUILD = "1.0.13"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
 DASH_H = 230            # высота списка сеансов на главном экране, px
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)
@@ -405,14 +405,12 @@ def daily_report(summary, day=None):
     if not rows:
         return ("ОТЧЁТ ЗА %s\n\nПродаж за этот день нет." % day.strftime("%d.%m.%Y")), ""
     head = "ОТЧЁТ ЗА %s\n" % day.strftime("%d.%m.%Y")
-    head += "покупок: %d · билетов: %d · сумма: %.0f ₽\n\n" % (
-        len(rows), sum(n for n, _ in total.values()), sum(a for _, a in total.values()))
+    head += "покупок: %d · билетов: %d\n\n" % (len(rows), sum(n for n, _ in total.values()))
     for kind in ("сайт", "терминал", "наличные"):
-        n, a = total[kind]
-        head += "%-10s билетов %4d   %8.0f ₽\n" % (kind, n, a)
+        head += "%-10s билетов %4d\n" % (kind, total[kind][0])
     lines = head + "\n--- покупки (по времени оплаты) ---\n"
     for hm, kind, qty, amount, title in sorted(rows):
-        lines += "%s  %-9s %2d бил.  %6.0f ₽  %s\n" % (hm, kind, qty, amount, title.replace("Каток ", ""))
+        lines += "%s  %-9s %2d бил.  %s\n" % (hm, kind, qty, title.replace("Каток ", ""))
     return lines, ""
 
 
