@@ -121,8 +121,7 @@ except ValueError:
 
 # Номер сборки: «1.0.1» (новый формат) или «20261229-8» (старые сборки до 1.0)
 VERSION_RE = r"\d+\.\d+\.\d+|20\d{6}-\d+"
-BUILD = "1.0.13"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
-DASH_H = 230            # высота списка сеансов на главном экране, px
+BUILD = "1.0.14"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)
 crm = cfg["crm"] if cfg.has_section("crm") else None
@@ -387,7 +386,8 @@ def daily_report(summary, day=None):
         "where": [{"field": "paid_at", "op": "gte", "value": since.strftime("%Y-%m-%dT%H:%M:%S.000000Z")},
                   {"field": "status", "op": "eq", "value": "trx_done"}],
         "limit": 500})
-    rows, total = [], {"сайт": [0, 0], "терминал": [0, 0], "наличные": [0, 0]}
+    total = {"сайт": 0, "терминал": 0, "наличные": 0}
+    by_sess = {}  # сеанс -> сколько билетов по каждому способу оплаты
     for t in r.get("items", []):
         tv = t.get("values") or {}
         deal_id = tv.get("deal")
@@ -398,19 +398,29 @@ def daily_report(summary, day=None):
             continue
         kind = kind_of(tv.get("account"))
         qty, title = deals[deal_id]
-        amount = float((tv.get("amount") or {}).get("value") or 0)
-        total[kind][0] += qty
-        total[kind][1] += amount
-        rows.append((when.strftime("%H:%M"), kind, qty, amount, title))
-    if not rows:
+        total[kind] += qty
+        # сеанс из названия заказа: «Каток 01.01.2027 15:00–16:30 (3 бил.)»
+        sess = title.replace("Каток ", "").split(" (")[0].strip() or "сеанс не указан"
+        when_hm = when.strftime("%H:%M")
+        g = by_sess.setdefault(sess, {"сайт": 0, "терминал": 0, "наличные": 0, "n": 0, "rows": []})
+        g[kind] += qty
+        g["n"] += 1
+        g["rows"].append((when_hm, kind, qty))
+    if not by_sess:
         return ("ОТЧЁТ ЗА %s\n\nПродаж за этот день нет." % day.strftime("%d.%m.%Y")), ""
     head = "ОТЧЁТ ЗА %s\n" % day.strftime("%d.%m.%Y")
-    head += "покупок: %d · билетов: %d\n\n" % (len(rows), sum(n for n, _ in total.values()))
+    head += "покупок: %d · билетов: %d\n\n" % (
+        sum(g["n"] for g in by_sess.values()), sum(total.values()))
     for kind in ("сайт", "терминал", "наличные"):
-        head += "%-10s билетов %4d\n" % (kind, total[kind][0])
-    lines = head + "\n--- покупки (по времени оплаты) ---\n"
-    for hm, kind, qty, amount, title in sorted(rows):
-        lines += "%s  %-9s %2d бил.  %s\n" % (hm, kind, qty, title.replace("Каток ", ""))
+        head += "%-10s билетов %4d\n" % (kind, total[kind])
+    lines = head + "\n--- по сеансам ---\n"
+    for sess in sorted(by_sess, key=lambda s: (s[6:10] + s[3:5] + s[0:2], s[11:16]) if len(s) > 15 else ("", "")):
+        g = by_sess[sess]
+        lines += "\n%s   билетов %d (покупок %d)\n" % (sess, sum(g[k] for k in ("сайт", "терминал", "наличные")), g["n"])
+        parts = ["%s %d" % (k, g[k]) for k in ("сайт", "терминал", "наличные") if g[k]]
+        lines += "   " + " · ".join(parts) + "\n"
+        for when_hm, kind, qty in sorted(g["rows"]):
+            lines += "     %s  %-9s %2d бил.\n" % (when_hm, kind, qty)
     return lines, ""
 
 
@@ -443,7 +453,7 @@ class App:
 
         # Главный вердикт
         self.status = tk.Label(
-            self.root, text="СКАННИРУЙТЕ\nQR-КОД", font=("Segoe UI", 56, "bold"),
+            self.root, text="СКАННИРУЙТЕ\nQR-КОД", font=("Segoe UI", 44, "bold"),
             bg="#111827", fg="#e5e7eb",
         )
         self.status.pack(expand=True, fill=tk.BOTH)
@@ -464,8 +474,11 @@ class App:
             anchor="w", pady=2)
         self.dash_head.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.dash_body = tk.Frame(self.dash, bg="#111827")
+        # высота списка сеансов: 150 px = 5 строк; остальное прокручивается колесом.
+        # Больше не делаем — иначе в окне 1000x700 не хватает места и Tk прячет
+        # кнопки внизу (так пропадала кнопка отчёта).
         self.dash_canvas = tk.Canvas(
-            self.dash_body, height=DASH_H, bg="#111827", highlightthickness=0, bd=0)
+            self.dash_body, height=150, bg="#111827", highlightthickness=0, bd=0)
         self.dash_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.dash_scroll = tk.Scrollbar(
             self.dash_body, orient=tk.VERTICAL, command=self.dash_canvas.yview,
@@ -486,8 +499,13 @@ class App:
         )
         self.sub.pack(fill=tk.X, pady=8)
 
+        # Низ окна — ОДИН блок (поле сканера, кнопки). Пока он не упакован в окно,
+        # Tk не может «сжать» его по частям: при нехватке места он целиком забирает
+        # нужную высоту, а ужимается большая надпись «СКАННИРУЙТЕ QR-КОД».
+        # Раньше кнопки лежали в окне по отдельности — и кнопка отчёта пропадала.
+        bottom = tk.Frame(self.root, bg="#111827")
         # Скрытое поле ввода — в него «печатает» сканер
-        self.entry = tk.Entry(self.root, font=("Consolas", 10), width=60)
+        self.entry = tk.Entry(bottom, font=("Consolas", 10), width=60)
         self.entry.pack(side=tk.BOTTOM, pady=4)
         self.entry.bind("<Return>", self.on_scan)
         self.entry.bind("<KP_Enter>", self.on_scan)
@@ -496,27 +514,28 @@ class App:
         # Ручное открытие (для персонала; пишется в журнал)
         if RELAY_BUTTON:
             self.manual_btn = tk.Button(
-                self.root, text="ОТКРЫТЬ ТУРНИКЕТ  (ручное)",
+                bottom, text="ОТКРЫТЬ ТУРНИКЕТ  (ручное)",
                 command=self.manual_open, font=("Segoe UI", 10, "bold"),
                 bg="#1f2937", fg="#9ca3af", activebackground="#374151",
                 activeforeground="#e5e7eb", bd=0, pady=6, cursor="hand2")
             self.manual_btn.pack(side=tk.BOTTOM, fill=tk.X)
 
-        # Проверить обновление вручную (сразу, не дожидаясь окна)
-        self.upd_btn = tk.Button(
-            self.root, text="⟳ ПРОВЕРИТЬ ОБНОВЛЕНИЕ",
-            command=self.check_update_click, font=("Segoe UI", 10, "bold"),
-            bg="#1f2937", fg="#6b7280", activebackground="#374151",
-            activeforeground="#e5e7eb", bd=0, pady=5, cursor="hand2")
-        self.upd_btn.pack(side=tk.BOTTOM, fill=tk.X)
-
-        # Отчёт за день (продажи из CRM: сайт, терминал, наличные)
+        # Отчёт за день и проверка обновления — в одном ряду
+        bar = tk.Frame(bottom, bg="#111827")
         self.rep_btn = tk.Button(
-            self.root, text="▮ ОТЧЁТ ЗА ДЕНЬ",
+            bar, text="▮ ОТЧЁТ ЗА ДЕНЬ",
             command=self.report_click, font=("Segoe UI", 10, "bold"),
             bg="#1f2937", fg="#9ca3af", activebackground="#374151",
             activeforeground="#e5e7eb", bd=0, pady=6, cursor="hand2")
-        self.rep_btn.pack(side=tk.BOTTOM, fill=tk.X)
+        self.rep_btn.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.upd_btn = tk.Button(
+            bar, text="⟳ ОБНОВЛЕНИЕ",
+            command=self.check_update_click, font=("Segoe UI", 10, "bold"),
+            bg="#1f2937", fg="#6b7280", activebackground="#374151",
+            activeforeground="#e5e7eb", bd=0, pady=6, cursor="hand2")
+        self.upd_btn.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        bar.pack(side=tk.BOTTOM, fill=tk.X)
+        bottom.pack(side=tk.BOTTOM, fill=tk.X)
         self.rep_win = None
 
         self.root.after(250, self.keep_focus)
