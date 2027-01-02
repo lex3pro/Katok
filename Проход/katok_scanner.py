@@ -121,7 +121,7 @@ except ValueError:
 
 # Номер сборки: «1.0.1» (новый формат) или «20261229-8» (старые сборки до 1.0)
 VERSION_RE = r"\d+\.\d+\.\d+|20\d{6}-\d+"
-BUILD = "1.0.14"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
+BUILD = "1.0.15"   # версия сборки; сверяется с version.txt в репозитории (см. СБОРКА.bat)
 
 # CRM для сводки дня на главном экране (валидация билетов этого не использует)
 crm = cfg["crm"] if cfg.has_section("crm") else None
@@ -356,7 +356,6 @@ def daily_report(summary, day=None):
     msk = dt.timezone(dt.timedelta(hours=3))
     if day is None:
         day = dt.datetime.now(msk).date()
-    since = dt.datetime.combine(day - dt.timedelta(days=1), dt.time(0), tzinfo=dt.timezone.utc)
 
     acct = {}
     r = summary._post("/objects/account/records/query", {"where": [], "limit": 100})
@@ -381,15 +380,24 @@ def daily_report(summary, day=None):
         v = it.get("values") or {}
         deals[it.get("id")] = (int(v.get("katok__qty") or 0), v.get("title") or "")
 
-    # проведённые платежи за последние сутки и текущий день
-    r = summary._post("/objects/transaction/records/query", {
-        "where": [{"field": "paid_at", "op": "gte", "value": since.strftime("%Y-%m-%dT%H:%M:%S.000000Z")},
-                  {"field": "status", "op": "eq", "value": "trx_done"}],
-        "limit": 500})
+    # проведённые платежи за текущий день — интервалами по 3 часа: CRM отдаёт не
+    # больше 500 записей за запрос, а в оживлённый день покупок бывает больше
+    start = dt.datetime.combine(day, dt.time(0), tzinfo=msk)
+    paid = {}
+    for h in range(0, 24, 3):
+        lo = start + dt.timedelta(hours=h)
+        hi = lo + dt.timedelta(hours=3)
+        utc = dt.timezone.utc
+        r = summary._post("/objects/transaction/records/query", {
+            "where": [{"field": "paid_at", "op": "gte", "value": lo.astimezone(utc).strftime("%Y-%m-%dT%H:%M:%S.000000Z")},
+                      {"field": "paid_at", "op": "lt", "value": hi.astimezone(utc).strftime("%Y-%m-%dT%H:%M:%S.000000Z")},
+                      {"field": "status", "op": "eq", "value": "trx_done"}],
+            "limit": 500})
+        for t in r.get("items", []):
+            paid[t.get("id")] = t.get("values") or {}
     total = {"сайт": 0, "терминал": 0, "наличные": 0}
     by_sess = {}  # сеанс -> сколько билетов по каждому способу оплаты
-    for t in r.get("items", []):
-        tv = t.get("values") or {}
+    for tv in paid.values():
         deal_id = tv.get("deal")
         if deal_id not in deals:
             continue  # не заказ катка
